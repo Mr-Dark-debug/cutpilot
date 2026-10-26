@@ -73,6 +73,9 @@ pub async fn run_whisper(
         "-pp".into(),
         // Suppress non-speech tokens ([MUSIC], [BLANK_AUDIO], …).
         "-sns".into(),
+        // A short text context keeps whisper from looping on music and wind noise.
+        "-mc".into(),
+        "64".into(),
     ];
     if let Some(preset) = tools::dtw_preset(&s.whisper_model) {
         // DTW token timestamps need flash attention off.
@@ -105,20 +108,73 @@ pub async fn run_whisper(
     }
     let json_path = out_base.with_extension("json");
     let raw = std::fs::read(&json_path).with_context(|| format!("whisper produced no {}", json_path.display()))?;
-    let v: serde_json::Value = serde_json::from_slice(&raw).context("whisper JSON")?;
+    let v = parse_whisper_bytes(&raw)?;
     let mut t = parse_whisper_json(&v);
     t.model = s.whisper_model;
     Ok(t)
 }
 
+/// whisper.cpp writes each token's raw bytes, so a character split across two
+/// tokens (common in Hindi and other non-Latin scripts) leaves invalid UTF-8 in
+/// the JSON. Invalid bytes are carried through parsing as private-use chars
+/// (U+F700 + byte) and turned back into bytes when tokens are joined into words.
+const RAW_BYTE_BASE: u32 = 0xF700;
+
+pub fn parse_whisper_bytes(raw: &[u8]) -> Result<serde_json::Value> {
+    let mut text = String::with_capacity(raw.len());
+    for chunk in raw.utf8_chunks() {
+        text.push_str(chunk.valid());
+        for &b in chunk.invalid() {
+            text.push(char::from_u32(RAW_BYTE_BASE + b as u32).unwrap());
+        }
+    }
+    serde_json::from_str(&text).context("whisper JSON")
+}
+
+fn token_bytes(text: &str, out: &mut Vec<u8>) {
+    let mut buf = [0u8; 4];
+    for c in text.chars() {
+        let u = c as u32;
+        if (RAW_BYTE_BASE..RAW_BYTE_BASE + 256).contains(&u) {
+            out.push((u - RAW_BYTE_BASE) as u8);
+        } else {
+            out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+        }
+    }
+}
+
+fn has_raw_bytes(text: &str) -> bool {
+    text.chars().any(|c| (RAW_BYTE_BASE..RAW_BYTE_BASE + 256).contains(&(c as u32)))
+}
+
 fn is_punct(s: &str) -> bool {
-    !s.is_empty() && s.chars().all(|c| !c.is_alphanumeric())
+    !s.is_empty() && !has_raw_bytes(s) && s.chars().all(|c| !c.is_alphanumeric())
+}
+
+/// Whisper's hallucination loops: "ाशाशाशाशा…".
+fn is_junk(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if chars.len() >= 12 {
+        let mut uniq = chars.clone();
+        uniq.sort();
+        uniq.dedup();
+        if uniq.len() <= 4 {
+            return true;
+        }
+    }
+    let bad = chars.iter().filter(|c| **c == '\u{FFFD}').count();
+    bad > 0 && bad * 2 >= chars.len()
 }
 
 pub fn parse_whisper_json(v: &serde_json::Value) -> Transcript {
     let language = v["result"]["language"].as_str().unwrap_or("").to_string();
-    let mut words: Vec<Word> = vec![];
-    let mut probs: Vec<Vec<f32>> = vec![];
+    struct Raw {
+        bytes: Vec<u8>,
+        start: f64,
+        end: f64,
+        probs: Vec<f32>,
+    }
+    let mut words: Vec<Raw> = vec![];
     for seg in v["transcription"].as_array().cloned().unwrap_or_default() {
         let seg_end = seg["offsets"]["to"].as_f64().unwrap_or(0.0) / 1000.0;
         for tok in seg["tokens"].as_array().cloned().unwrap_or_default() {
@@ -134,34 +190,38 @@ pub fn parse_whisper_json(v: &serde_json::Value) -> Transcript {
             if clean.is_empty() {
                 continue;
             }
+            let mut bytes = vec![];
+            token_bytes(clean, &mut bytes);
             if starts_word && !is_punct(clean) {
-                words.push(Word { text: clean.to_string(), start: t, end: seg_end, p });
-                probs.push(vec![p]);
+                words.push(Raw { bytes, start: t, end: seg_end, probs: vec![p] });
             } else if let Some(last) = words.last_mut() {
-                last.text.push_str(clean);
-                if let Some(pp) = probs.last_mut() {
-                    if !is_punct(clean) {
-                        pp.push(p);
-                    }
+                last.bytes.extend_from_slice(&bytes);
+                if !is_punct(clean) {
+                    last.probs.push(p);
                 }
             } else {
-                words.push(Word { text: clean.to_string(), start: t, end: seg_end, p });
-                probs.push(vec![p]);
+                words.push(Raw { bytes, start: t, end: seg_end, probs: vec![p] });
             }
         }
     }
-    // Drop non-speech annotations like "[BLANK_AUDIO]" or "(music)".
+    // Decode joined bytes; drop non-speech annotations ("[BLANK_AUDIO]", "(music)") and loops.
     let re = regex::Regex::new(r"\[[^\]]*\]|\([^)]*\)|\*[^*]*\*").unwrap();
-    let mut keep_w = vec![];
-    let mut keep_p = vec![];
-    for (w, p) in words.into_iter().zip(probs.into_iter()) {
-        let text = re.replace_all(&w.text, "").trim().to_string();
-        if !text.is_empty() && text.chars().any(|c| c.is_alphanumeric()) {
-            keep_w.push(Word { text, ..w });
-            keep_p.push(p);
+    let mut out: Vec<Word> = vec![];
+    for w in words {
+        let decoded = String::from_utf8_lossy(&w.bytes).to_string();
+        let text = re.replace_all(&decoded, "").replace('\u{FFFD}', "").trim().to_string();
+        if text.is_empty() || !text.chars().any(|c| c.is_alphanumeric()) || is_junk(&decoded) {
+            continue;
         }
+        // The same word over and over is a loop, not speech.
+        let repeats = out.iter().rev().take_while(|o| o.text.to_lowercase() == text.to_lowercase()).count();
+        if repeats >= 3 {
+            continue;
+        }
+        let p = if w.probs.is_empty() { 0.0 } else { w.probs.iter().sum::<f32>() / w.probs.len() as f32 };
+        out.push(Word { text, start: w.start, end: w.end, p });
     }
-    let (mut words, probs) = (keep_w, keep_p);
+    let mut words = out;
     // Monotonic starts; end = next start.
     for i in 1..words.len() {
         if words[i].start < words[i - 1].start {
@@ -172,8 +232,6 @@ pub fn parse_whisper_json(v: &serde_json::Value) -> Transcript {
         if i + 1 < words.len() {
             words[i].end = words[i + 1].start.max(words[i].start);
         }
-        let pp = &probs[i];
-        words[i].p = if pp.is_empty() { 0.0 } else { pp.iter().sum::<f32>() / pp.len() as f32 };
     }
     Transcript { language, model: String::new(), words }
 }
@@ -476,6 +534,39 @@ fn realign_window(words: &[Word], regions: &[Span], assign: &mut [usize], ja: us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_utf8_tokens_are_rejoined_and_loops_dropped() {
+        // "नमस्ते" split across two tokens (raw bytes), then a hallucination loop –
+        // the real failure from Hindi footage.
+        let namaste = "नमस्ते".as_bytes();
+        let mut raw = br#"{"result":{"language":"hi"},"transcription":[{"offsets":{"from":0,"to":3000},"tokens":["#.to_vec();
+        raw.extend_from_slice(br#"{"text":" "#);
+        raw.extend_from_slice(&namaste[..2]);
+        raw.extend_from_slice(br#"","offsets":{"from":0,"to":100},"p":0.9,"t_dtw":10},{"text":""#);
+        raw.extend_from_slice(&namaste[2..]);
+        raw.extend_from_slice(br#"","offsets":{"from":100,"to":500},"p":0.9,"t_dtw":20},{"text":" "#);
+        for _ in 0..12 {
+            raw.extend_from_slice("ाश".as_bytes());
+        }
+        raw.extend_from_slice(&"ा".as_bytes()[..2]);
+        raw.extend_from_slice(br#"","offsets":{"from":500,"to":3000},"p":0.2,"t_dtw":60}]}]}"#);
+        assert!(serde_json::from_slice::<serde_json::Value>(&raw).is_err(), "test input must be invalid UTF-8");
+        let v = parse_whisper_bytes(&raw).unwrap();
+        let t = parse_whisper_json(&v);
+        let texts: Vec<&str> = t.words.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(texts, vec!["नमस्ते"]);
+    }
+
+    #[test]
+    fn repeated_word_loops_are_capped() {
+        let tokens: Vec<String> = (0..10)
+            .map(|i| format!(r#"{{"text":" okay","offsets":{{"from":{0},"to":{0}}},"p":0.5,"t_dtw":{1}}}"#, i * 100, i * 10))
+            .collect();
+        let raw = format!(r#"{{"result":{{"language":"en"}},"transcription":[{{"offsets":{{"from":0,"to":1000}},"tokens":[{}]}}]}}"#, tokens.join(","));
+        let t = parse_whisper_json(&parse_whisper_bytes(raw.as_bytes()).unwrap());
+        assert_eq!(t.words.len(), 3);
+    }
 
     #[test]
     fn repeated_phrase_with_collapsed_timestamps_is_realigned() {

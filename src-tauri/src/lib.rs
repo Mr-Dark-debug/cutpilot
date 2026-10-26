@@ -16,7 +16,7 @@ pub mod tools;
 pub mod transcribe;
 pub mod util;
 
-mod commands;
+pub mod commands;
 
 use std::sync::Arc;
 
@@ -93,6 +93,11 @@ pub fn run() {
             commands::add_sources,
             commands::remove_source,
             commands::add_reference,
+            commands::add_photos,
+            commands::remove_photo,
+            commands::set_outro,
+            commands::scan_folder,
+            commands::set_playback_caps,
             commands::remove_reference,
             commands::start_pipeline,
             commands::revise_edit,

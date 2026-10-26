@@ -24,7 +24,7 @@ const TABS = [
 const LANGS = [
   ["auto", "Detect automatically"],
   ["en", "English"],
-  ["hi", "Hindi"],
+  ["hi", "Hindi / Hinglish (Hindi + English)"],
   ["es", "Spanish"],
   ["fr", "French"],
   ["de", "German"],
@@ -296,7 +296,7 @@ function Transcription({ settings, set }: { settings: S; set: (p: Partial<S>) =>
             </Button>
           </Row>
         )}
-        <Row title="Spoken language" hint="Pick it if detection gets it wrong (e.g. Hinglish detected as English).">
+        <Row title="Spoken language" hint="Speak Hindi mixed with English? Choose Hindi / Hinglish – auto-detect often hears it as English and mistranslates it.">
           <Select className="w-64" align="right" value={settings.language} onChange={(language) => set({ language })} options={LANGS.map(([value, label]) => ({ value, label }))} />
         </Row>
         <Row

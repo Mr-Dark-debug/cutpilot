@@ -323,6 +323,7 @@ pub async fn fill(
     edit: &mut Edit,
     broll_dir: &Path,
     vertical: bool,
+    photos: &[crate::project::Photo],
     cancel: &CancellationToken,
     progress: &(dyn Fn(f64, &str) + Send + Sync),
 ) -> Result<(usize, usize)> {
@@ -343,6 +344,21 @@ pub async fn fill(
         if let Some(item) = b.library.as_ref().and_then(|id| lib.iter().find(|l| &l.id == id)) {
             used.insert(item.id.clone());
             edit.broll[i].asset = Some(asset_from_library(item));
+            filled += 1;
+            continue;
+        }
+        if let Some(ph) = b.library.as_ref().and_then(|id| photos.iter().find(|p| &p.id == id)) {
+            edit.broll[i].asset = Some(Asset {
+                kind: "photo".into(),
+                id: ph.id.clone(),
+                path: ph.path.clone(),
+                thumb: ph.thumb.clone().unwrap_or_default(),
+                duration: 5.0,
+                width: ph.width,
+                height: ph.height,
+                is_image: true,
+                ..Default::default()
+            });
             filled += 1;
             continue;
         }

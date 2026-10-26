@@ -186,7 +186,16 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player({ project,
 
   const title = timeline.titles.find((x) => t >= x.start && t < x.end);
   const caption = cc ? timeline.captions.find((x) => t >= x.start && t < x.end) : undefined;
-  const sources = useMemo(() => project.sources.filter((s) => clips.some((c) => c.source === s.id)), [project.sources, clips]);
+  // Only the playing source and the next couple are mounted: a vlog can have
+  // dozens of 4K clips and loading them all at once stalls the WebView.
+  const ci = clipAt(t);
+  const warm = useMemo(() => {
+    const ids = new Set<string>([active]);
+    for (let i = Math.max(0, ci); i < clips.length && ids.size < 3; i++) ids.add(clips[i].source);
+    return ids;
+  }, [active, ci, clips]);
+  const sources = useMemo(() => project.sources.filter((s) => warm.has(s.id)), [project.sources, warm]);
+  const zoom = clips[ci]?.zoom > 1 ? clips[ci].zoom : 1;
 
   return (
     <div className="flex h-full flex-col">
@@ -205,14 +214,19 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player({ project,
                 muted={muted}
                 onLoadedData={() => {
                   setReady(true);
-                  if (s.id === active && !state.current.playing) seek(state.current.t);
+                  // Mounted late (after a seek far ahead): bring it to the right frame.
+                  if (s.id === active) seek(state.current.t);
                 }}
+                style={s.id === active && zoom > 1 ? { transform: `scale(${zoom})` } : undefined}
                 className={clsx("absolute inset-0 h-full w-full", vertical ? "object-cover" : "object-contain", s.id === active ? "opacity-100" : "opacity-0")}
               />
             ))}
             {overlay?.asset &&
               (overlay.asset.isImage ? (
-                <img src={fileSrc(overlay.asset.path)} className="absolute inset-0 h-full w-full object-cover" />
+                <div className="absolute inset-0 overflow-hidden bg-black">
+                  <img src={fileSrc(overlay.asset.path)} className="absolute inset-0 h-full w-full scale-110 object-cover opacity-60 blur-2xl" />
+                  <img src={fileSrc(overlay.asset.path)} className="absolute inset-0 h-full w-full object-contain" />
+                </div>
               ) : (
                 <video ref={broll} key={overlay.id} src={fileSrc(overlay.asset.path)} muted playsInline className="absolute inset-0 h-full w-full object-cover" />
               ))}

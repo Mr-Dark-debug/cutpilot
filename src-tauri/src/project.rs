@@ -25,6 +25,46 @@ pub struct Source {
     pub thumb: Option<String>,
     pub analyzed: bool,
     pub language: String,
+    /// "" (main footage) or "outro" (appended at the end of every edit, never cut).
+    pub role: String,
+}
+
+impl Source {
+    pub fn is_outro(&self) -> bool {
+        self.role == "outro"
+    }
+}
+
+/// A still photo from the shoot, usable as B-roll (id "P1", "P2", …).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Photo {
+    pub id: String,
+    pub path: String,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub thumb: Option<String>,
+    pub description: String,
+}
+
+/// What the AI saw in a clip (from its contact sheets).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Moment {
+    pub start: f64,
+    pub end: f64,
+    pub description: String,
+    pub kind: String,
+    pub quality: String,
+    pub highlight: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VisualNotes {
+    pub summary: String,
+    pub moments: Vec<Moment>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -136,6 +176,7 @@ pub struct Project {
     pub exports: Vec<ExportItem>,
     pub chat: Vec<ChatMessage>,
     pub batch_id: Option<String>,
+    pub photos: Vec<Photo>,
 }
 
 impl Project {
@@ -163,6 +204,16 @@ impl Project {
     pub fn next_source_id(&self) -> String {
         let n = self.sources.iter().filter_map(|s| s.id.trim_start_matches('A').parse::<u32>().ok()).max().unwrap_or(0);
         format!("A{}", n + 1)
+    }
+    pub fn next_photo_id(&self) -> String {
+        let n = self.photos.iter().filter_map(|s| s.id.trim_start_matches('P').parse::<u32>().ok()).max().unwrap_or(0);
+        format!("P{}", n + 1)
+    }
+    pub fn outro(&self) -> Option<&Source> {
+        self.sources.iter().find(|s| s.is_outro())
+    }
+    pub fn main_sources(&self) -> impl Iterator<Item = &Source> {
+        self.sources.iter().filter(|s| !s.is_outro())
     }
     pub fn next_ref_id(&self) -> String {
         let n = self.references.iter().filter_map(|s| s.id.trim_start_matches('R').parse::<u32>().ok()).max().unwrap_or(0);
@@ -252,6 +303,8 @@ pub struct NewProject {
     pub engine: Option<EngineChoice>,
     pub aspect: String,
     pub batch_id: Option<String>,
+    pub photos: Vec<String>,
+    pub outro: Option<String>,
 }
 
 pub fn create(np: NewProject) -> Result<Project> {
@@ -286,6 +339,10 @@ pub fn create(np: NewProject) -> Result<Project> {
         let sid = p.next_source_id();
         p.sources.push(Source { id: sid, name: util::file_stem(&path), path, ..Default::default() });
     }
+    add_photos_to(&mut p, &np.photos);
+    if let Some(o) = np.outro.filter(|o| !o.trim().is_empty()) {
+        set_outro_on(&mut p, Some(o));
+    }
     for input in np.references {
         add_reference_to(&mut p, &input);
     }
@@ -318,14 +375,114 @@ pub fn read_utterances(p: &Project, source_id: &str) -> Vec<Utterance> {
     util::read_json(&p.work_dir(source_id).join("utterances.json")).unwrap_or_default()
 }
 
-/// All utterances across analyzed sources, renumbered globally (U1…Un) in source order.
-pub fn all_utterances(p: &Project) -> Vec<Utterance> {
+pub fn add_photos_to(p: &mut Project, paths: &[String]) {
+    for path in paths {
+        if !Path::new(path).exists() || p.photos.iter().any(|x| &x.path == path) {
+            continue;
+        }
+        let id = p.next_photo_id();
+        p.photos.push(Photo { id, name: util::file_stem(path), path: path.clone(), ..Default::default() });
+    }
+}
+
+/// Sets (or clears) the clip that every edit ends with.
+pub fn set_outro_on(p: &mut Project, path: Option<String>) {
+    p.sources.retain(|s| !s.is_outro());
+    if let Some(path) = path {
+        p.sources.push(Source { id: "OUT".into(), name: util::file_stem(&path), path, role: "outro".into(), ..Default::default() });
+    }
+}
+
+pub fn read_visual(p: &Project, source_id: &str) -> Option<VisualNotes> {
+    util::read_json(&p.work_dir(source_id).join("visual.json")).ok()
+}
+
+/// Footage without speech, as selectable shots: whole clips with no talking, and
+/// (when `gaps` is on) the longer stretches between spoken parts.
+fn shots_for(p: &Project, s: &Source, speech: &[Utterance], gaps: bool) -> Vec<Utterance> {
+    let Some(info) = &s.info else { return vec![] };
+    if !info.has_video || info.duration <= 0.5 {
+        return vec![];
+    }
+    let real: Vec<&Utterance> = speech.iter().filter(|u| u.kind == "speech").collect();
+    if !gaps && !real.is_empty() {
+        return vec![];
+    }
+    let mut free: Vec<(f64, f64)> = vec![];
+    let mut cursor = 0.0;
+    for u in &real {
+        if u.start - 0.25 > cursor {
+            free.push((cursor, u.start - 0.25));
+        }
+        cursor = u.end + 0.25;
+    }
+    if info.duration > cursor {
+        free.push((cursor, info.duration));
+    }
+    let visual = read_visual(p, &s.id);
     let mut out = vec![];
-    let mut n = 1;
-    for s in &p.sources {
-        for mut u in read_utterances(p, &s.id) {
-            u.id = format!("U{n}");
-            n += 1;
+    for (a, b) in free {
+        let len = b - a;
+        if len < 2.0 {
+            continue;
+        }
+        let pieces = (len / 6.0).ceil().max(1.0) as usize;
+        let step = len / pieces as f64;
+        for k in 0..pieces {
+            let (st, en) = (a + k as f64 * step, a + (k + 1) as f64 * step);
+            let mid = (st + en) / 2.0;
+            let text = visual
+                .as_ref()
+                .and_then(|v| v.moments.iter().find(|m| mid >= m.start && mid <= m.end).or_else(|| v.moments.iter().min_by(|x, y| ((x.start + x.end) / 2.0 - mid).abs().partial_cmp(&((y.start + y.end) / 2.0 - mid).abs()).unwrap())))
+                .map(|m| {
+                    let mut t = m.description.clone();
+                    if m.highlight {
+                        t.push_str(" ★");
+                    }
+                    if m.quality == "poor" {
+                        t.push_str(" (shaky/poor)");
+                    }
+                    t
+                })
+                .unwrap_or_else(|| "visual footage, no speech".into());
+            out.push(Utterance {
+                id: String::new(),
+                source: s.id.clone(),
+                start: st,
+                end: en,
+                text,
+                word_start: 0,
+                word_end: 0,
+                kind: "shot".into(),
+            });
+        }
+    }
+    out
+}
+
+/// All utterances (U1…) across the main footage, in source order.
+pub fn all_utterances(p: &Project) -> Vec<Utterance> {
+    all_units(p, false)
+}
+
+/// All utterances (U1…) and, for vlog-type styles, shots (S1…) across the main
+/// footage, in source order, renumbered globally.
+pub fn all_units(p: &Project, with_shots: bool) -> Vec<Utterance> {
+    let mut out = vec![];
+    let (mut n, mut k) = (1, 1);
+    for s in p.main_sources() {
+        let speech = read_utterances(p, &s.id);
+        let mut units = speech.clone();
+        units.extend(shots_for(p, s, &speech, with_shots));
+        units.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap());
+        for mut u in units {
+            if u.kind == "shot" {
+                u.id = format!("S{k}");
+                k += 1;
+            } else {
+                u.id = format!("U{n}");
+                n += 1;
+            }
             out.push(u);
         }
     }

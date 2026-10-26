@@ -5,7 +5,7 @@ import { useEffect, useState } from "react";
 import { Sidebar } from "./components/Sidebar";
 import { Spotlight } from "./components/Spotlight";
 import { clsx } from "./components/ui";
-import { isTauri } from "./lib/api";
+import { api, isTauri } from "./lib/api";
 import { useStore } from "./lib/store";
 import type { JobInfo } from "./lib/types";
 import { checkForUpdate } from "./lib/updater";
@@ -23,6 +23,15 @@ export default function App() {
   const init = useStore((s) => s.init);
   const [ready, setReady] = useState(false);
   const [dragging, setDragging] = useState(false);
+
+  // Tell the backend whether this WebView plays HEVC (Windows' HEVC extension), so
+  // phone footage doesn't need a slow proxy.
+  useEffect(() => {
+    if (!isTauri) return;
+    const v = document.createElement("video");
+    const hevc = ["video/mp4; codecs=\"hvc1.1.6.L153.B0\"", "video/mp4; codecs=\"hev1.1.6.L153.B0\""].some((t) => v.canPlayType(t) !== "");
+    api.setPlaybackCaps(hevc).catch(() => {});
+  }, []);
 
   useEffect(() => {
     init()

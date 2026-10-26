@@ -54,6 +54,9 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = args.first().cloned().unwrap_or_default();
     cutpilot_lib::util::migrate_legacy_data();
+    // No WebView here to ask; Windows with the HEVC extension plays phone/action-cam
+    // footage directly, so only make proxies when asked.
+    cutpilot_lib::media::set_hevc_playback(!args.iter().any(|a| a == "--proxies"));
     tauri::async_runtime::block_on(async move {
         let jobs = Jobs::new(Arc::new(Console));
         match cmd.as_str() {
@@ -110,6 +113,8 @@ fn main() -> Result<()> {
                     engine,
                     aspect: flag(&args, "--aspect").unwrap_or_default(),
                     batch_id: None,
+                    photos: vec![],
+                    outro: flag(&args, "--outro"),
                 })?;
                 println!("project {} at {}", p.id, p.dir);
                 let pid = p.id.clone();
@@ -119,6 +124,13 @@ fn main() -> Result<()> {
                 });
                 wait(&jobs, &job).await?;
                 println!("done: {}", project::get(&p.id)?.dir);
+            }
+            "parse-whisper" => {
+                // Debug: parse a whisper.cpp full-JSON file the way the pipeline does.
+                let raw = std::fs::read(args.get(1).cloned().unwrap_or_default())?;
+                let t = cutpilot_lib::transcribe::parse_whisper_json(&cutpilot_lib::transcribe::parse_whisper_bytes(&raw)?);
+                println!("language {} · {} words", t.language, t.words.len());
+                println!("{}", t.words.iter().take(60).map(|w| w.text.as_str()).collect::<Vec<_>>().join(" "));
             }
             "term" => {
                 // Opens a visible PowerShell window the same way the app's Sign in buttons do.
@@ -190,6 +202,27 @@ fn main() -> Result<()> {
                     pipeline::with_status(ctx, pid.clone(), move |ctx| pipeline::run_pipeline(ctx, pid, Default::default())).await
                 });
                 wait(&jobs, &job).await?;
+            }
+            "attach" => {
+                // attach <id> [--folder DIR] [--outro FILE]: adds a folder's videos/photos and sets the outro.
+                let id = args.get(1).cloned().unwrap_or_default();
+                let mut vids = vec![];
+                let mut pics = vec![];
+                if let Some(dir) = flag(&args, "--folder") {
+                    let scan = cutpilot_lib::commands::scan_folder(vec![dir]);
+                    vids = scan.videos;
+                    pics = scan.photos;
+                }
+                let outro = flag(&args, "--outro");
+                cutpilot_lib::commands::add_sources(id.clone(), vids).map_err(anyhow::Error::msg)?;
+                let p = project::update(&id, |p| {
+                    project::add_photos_to(p, &pics);
+                    if outro.is_some() {
+                        project::set_outro_on(p, outro.clone());
+                    }
+                    Ok(())
+                })?;
+                println!("{} sources, {} photos, outro: {:?}", p.sources.len(), p.photos.len(), p.outro().map(|o| o.name.clone()));
             }
             "revise" => {
                 let id = args.get(1).cloned().unwrap_or_default();

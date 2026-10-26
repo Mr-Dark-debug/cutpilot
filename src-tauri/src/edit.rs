@@ -147,6 +147,8 @@ pub struct Clip {
     pub segment: usize,
     pub enabled: bool,
     pub text: String,
+    /// Punch-in zoom (1.0 = none; 0 in older edits also means none).
+    pub zoom: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -290,6 +292,7 @@ pub fn resolve_plan(plan: &Plan, utts: &[Utterance], durations: &HashMap<String,
                 segment: seg_idx,
                 enabled: true,
                 text,
+                zoom: 1.0,
             });
             run.clear();
         };
@@ -480,6 +483,7 @@ pub struct TlClip {
     pub frames_in: i64,
     pub frames_len: i64,
     pub frames_start: i64,
+    pub zoom: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -592,6 +596,7 @@ pub fn timeline(edit: &Edit, sources: &[SourceRef]) -> Timeline {
             frames_in: fin,
             frames_len: len,
             frames_start: cursor,
+            zoom: if c.zoom > 1.0 { c.zoom } else { 1.0 },
         });
         cursor += len;
     }
@@ -758,6 +763,24 @@ mod tests {
     }
 
     #[test]
+    fn jump_cuts_alternate_punch_ins_and_shots_reset() {
+        let mut shot = u("S1", 20.0, 24.0);
+        shot.kind = "shot".into();
+        let all = vec![u("U1", 1.0, 3.0), u("U2", 5.0, 7.0), u("U3", 9.0, 11.0), shot.clone(), u("U4", 30.0, 32.0)];
+        let clip = |id: &str, s: f64, e: f64| Clip { id: id.into(), source: "A1".into(), start: s, end: e, enabled: true, ..Default::default() };
+        let mut e = Edit {
+            clips: vec![clip("c1", 0.9, 3.1), clip("c2", 4.9, 7.1), clip("c3", 8.9, 11.1), clip("c4", 20.0, 24.0), clip("c5", 29.9, 32.1)],
+            ..Default::default()
+        };
+        apply_punch_ins(&mut e, &all, 1.12);
+        let z: Vec<f64> = e.clips.iter().map(|c| c.zoom).collect();
+        assert_eq!(z, vec![1.0, 1.12, 1.0, 1.0, 1.0], "{z:?}");
+        let info = MediaInfo { duration: 40.0, fps_num: 30, fps_den: 1, has_video: true, ..Default::default() };
+        let tl = timeline(&e, &[SourceRef { id: "A1", info: &info, words: &[] }]);
+        assert_eq!(tl.clips[1].zoom, 1.12);
+    }
+
+    #[test]
     fn contiguous_utterances_merge_and_gaps_are_cut() {
         let plan = Plan {
             segments: vec![PlanSegment { ids: vec!["U1".into(), "U2".into(), "U3".into()], label: "Intro".into(), reason: "".into() }],
@@ -852,5 +875,33 @@ mod schema_tests {
         check_strict(&super::plan_schema(), "plan");
         check_strict(&crate::style::style_summary_schema(), "style");
         check_strict(&crate::prompts::library_schema(), "library");
+        check_strict(&crate::prompts::visual_schema(), "visual");
+    }
+}
+
+
+/// Instagram/YouTube-style punch-ins: on a jump cut (two consecutive spoken
+/// clips from the same take), alternate between the normal frame and a slight
+/// zoom so the cut reads as intentional.
+pub fn apply_punch_ins(edit: &mut Edit, utts: &[Utterance], amount: f64) {
+    let is_shot = |c: &Clip| utts.iter().any(|u| u.kind == "shot" && u.source == c.source && c.start < u.end && c.end > u.start && (u.end - u.start) * 0.5 < (c.end.min(u.end) - c.start.max(u.start)));
+    let mut zoomed = false;
+    let mut prev: Option<(String, f64)> = None;
+    for c in edit.clips.iter_mut() {
+        c.zoom = 1.0;
+        if !c.enabled {
+            continue;
+        }
+        let shot = is_shot(c);
+        let jump = !shot && matches!(&prev, Some((src, end)) if *src == c.source && c.start >= *end - 0.05 && c.start - *end < 20.0);
+        if jump {
+            zoomed = !zoomed;
+            if zoomed {
+                c.zoom = amount;
+            }
+        } else {
+            zoomed = false;
+        }
+        prev = if shot { None } else { Some((c.source.clone(), c.end)) };
     }
 }

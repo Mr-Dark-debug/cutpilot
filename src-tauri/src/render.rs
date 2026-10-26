@@ -114,7 +114,8 @@ pub async fn render(
             let dur = c.src_out - c.src_in;
             args.extend(["-ss".into(), format!("{:.6}", c.src_in), "-t".into(), format!("{dur:.6}"), "-i".into(), src.path.clone()]);
             if info.has_video {
-                let _ = write!(graph, "[{i}:v]{},fps={fps},format=yuv420p,setsar=1[v{i}];", fit(w, h, vertical));
+                let zoom = if c.zoom > 1.001 { format!("crop=iw/{z:.4}:ih/{z:.4},", z = c.zoom) } else { String::new() };
+                let _ = write!(graph, "[{i}:v]{zoom}{},fps={fps},format=yuv420p,setsar=1[v{i}];", fit(w, h, vertical));
             } else {
                 let _ = write!(graph, "color=c=black:s={w}x{h}:r={fps}:d={dur:.6},format=yuv420p,setsar=1[v{i}];");
             }
@@ -195,10 +196,20 @@ pub async fn render(
                     a.path.clone(),
                 ]);
             }
+            // Photos keep their whole frame over a blurred copy of themselves (no black bars, no
+            // cropped-off heads on portrait shots).
+            let look = if a.is_image {
+                format!(
+                    "split[pa{k}][pb{k}];[pa{k}]{},boxblur=24:2,eq=brightness=-0.08[pbg{k}];[pb{k}]{}[pfg{k}];[pbg{k}][pfg{k}]overlay=(W-w)/2:(H-h)/2",
+                    fit(w, h, true),
+                    format!("scale={w}:{h}:force_original_aspect_ratio=decrease")
+                )
+            } else {
+                fit(w, h, true)
+            };
             let _ = write!(
                 graph,
-                "[{input_n}:v]{},fps={fps},format=yuv420p,setsar=1,setpts=PTS-STARTPTS+{:.6}/TB[b{k}];[{vlabel}][b{k}]overlay=eof_action=pass:enable='between(t,{:.4},{:.4})'[vb{k}];",
-                fit(w, h, true),
+                "[{input_n}:v]{look},fps={fps},format=yuv420p,setsar=1,setpts=PTS-STARTPTS+{:.6}/TB[b{k}];[{vlabel}][b{k}]overlay=eof_action=pass:enable='between(t,{:.4},{:.4})'[vb{k}];",
                 b.start,
                 b.start,
                 b.end

@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.2.0
+
+Vlogs and long, multi-clip shoots.
+
+- **Fixed: "whisper JSON: invalid unicode code point".** Hindi and other non-Latin speech could make Whisper split a character across tokens, which broke transcription of the whole project. CutPilot now reads Whisper's output byte by byte, rejoins split characters, and drops Whisper's repetition loops ("ha ha ha ha…", "[music]").
+- **CutPilot watches your footage.** Every clip gets fast contact sheets, and the AI writes notes on what each part shows (places, food, people, action, best moments, shaky shots) before planning, so scenery and action without talking can be used too.
+- **Shots:** vlog, travel, cooking, fitness, review, story, promo, Shorts and gaming styles let the AI use footage without talking (establishing shots, montages, cut-aways) alongside the transcript.
+- **Photos:** add photos (or a whole folder); the AI looks at them and uses them as quick cut-aways and in montages. Photos render over a blurred copy of themselves, so portrait shots don't get cropped or black bars.
+- **Outro:** pick a clip every edit ends with (a song, an end card); the AI builds up to it.
+- **Add a folder:** the Studio composer and the Footage tab take a whole folder (videos become footage, images become photos, in filename order). You can also drop a folder on the window.
+- **Punch-ins:** talking-head, vlog, Shorts, reaction, review, gaming and travel styles alternate a subtle zoom on jump cuts. They render, show in the preview and carry over to Resolve/Premiere/FCP as a transform.
+- **Faster with phone and action-cam footage:** no slow proxy copies for 4K HEVC when Windows can play it (HEVC Video Extension), no scene detection pass, and the preview loads only the clips it's about to play.
+- A clip that can't be read is skipped (and listed) instead of stopping the whole edit.
+
 ## 1.1.0
 
 A redesign of the workspace and a real editing timeline.

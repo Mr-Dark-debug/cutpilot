@@ -3,6 +3,7 @@ import type {
   AppInfo,
   Edit,
   EditBundle,
+  FolderScan,
   EngineChoice,
   EngineModel,
   ExportItem,
@@ -49,6 +50,8 @@ export interface NewProjectArgs {
   engine?: EngineChoice | null;
   aspect?: string;
   music?: string | null;
+  photos?: string[];
+  outro?: string | null;
 }
 
 export interface ProjectPatch {
@@ -78,6 +81,11 @@ export const api = {
   deleteProject: (id: string) => call<void>("delete_project", { id }),
   addSources: (id: string, paths: string[]) => call<Project>("add_sources", { id, paths }),
   removeSource: (id: string, sourceId: string) => call<Project>("remove_source", { id, sourceId }),
+  addPhotos: (id: string, paths: string[]) => call<Project>("add_photos", { id, paths }),
+  removePhoto: (id: string, photoId: string) => call<Project>("remove_photo", { id, photoId }),
+  setOutro: (id: string, path: string | null) => call<Project>("set_outro", { id, path }),
+  scanFolder: (paths: string[]) => call<FolderScan>("scan_folder", { paths }),
+  setPlaybackCaps: (hevc: boolean) => call<void>("set_playback_caps", { hevc }),
   addReference: (id: string, input: string) => call<Project>("add_reference", { id, input }),
   removeReference: (id: string, refId: string) => call<Project>("remove_reference", { id, refId }),
   startPipeline: (id: string, opts?: { reanalyze?: boolean; analyzeOnly?: boolean }) =>
@@ -126,6 +134,8 @@ function normalize(a: NewProjectArgs) {
     engine: a.engine ?? null,
     aspect: a.aspect ?? "",
     music: a.music ?? null,
+    photos: a.photos ?? [],
+    outro: a.outro ?? null,
   };
 }
 

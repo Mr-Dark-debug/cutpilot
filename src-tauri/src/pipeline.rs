@@ -85,6 +85,22 @@ pub async fn analyze_source(ctx: &Ctx, project_id: &str, source_id: &str, base: 
     }
     ctx.project_changed(project_id);
 
+    if src.is_outro() {
+        let t = work.join("thumb.jpg");
+        if info.has_video && !t.exists() {
+            let _ = media::thumbnail(&path, (info.duration * 0.3).min(10.0), &t, 640).await;
+        }
+        let thumb = t.exists().then(|| t.to_string_lossy().to_string());
+        project::update(project_id, |p| {
+            if let Some(s) = p.sources.iter_mut().find(|s| s.id == source_id) {
+                s.analyzed = true;
+                s.thumb = thumb;
+            }
+            Ok(())
+        })?;
+        return Ok(());
+    }
+
     let mut language = String::new();
     if info.has_audio {
         let wav = work.join("audio.wav");
@@ -144,15 +160,9 @@ pub async fn analyze_source(ctx: &Ctx, project_id: &str, source_id: &str, base: 
         if t.exists() {
             thumb = Some(t.to_string_lossy().to_string());
         }
-        let scenes_path = work.join("scenes.json");
-        if !scenes_path.exists() {
-            ctx.stage(&format!("Finding scene changes · {}", src.name), at(0.72));
-            let scenes = media::detect_scenes(&path, 0.35, None, &ctx.cancel).await.unwrap_or_default();
-            util::write_json(&scenes_path, &scenes)?;
-        }
         if settings::get().use_frames && !work.join("sheets.json").exists() {
             ctx.stage(&format!("Making contact sheets · {}", src.name), at(0.80));
-            let sheets = media::contact_sheets(&path, info.duration, &work.join("sheets"), 8, &ctx.cancel).await?;
+            let sheets = media::contact_sheets(&path, info.duration, &work.join("sheets"), 4, &ctx.cancel).await?;
             util::write_json(&work.join("sheets.json"), &sheets)?;
         }
         if media::needs_proxy(&path, &info) {
@@ -427,15 +437,16 @@ fn cut_params(style: &style::Style, p: &Project) -> CutParams {
 pub async fn plan_edit(ctx: &Ctx, project_id: &str, request: Option<String>, base: f64, span: f64) -> Result<u32> {
     let p = project::get(project_id)?;
     let style = style::get(&p.style_id);
-    let utts = project::all_utterances(&p);
-    if utts.iter().all(|u| u.kind != "speech") {
-        bail!("No speech was found in the footage, so there is nothing to edit by transcript.");
+    let utts = project::all_units(&p, style.use_shots);
+    if utts.iter().all(|u| u.kind != "speech" && u.kind != "shot") {
+        bail!("No usable footage was found (no speech and no video shots).");
     }
     let library = broll::library();
     let use_frames = settings::get().use_frames;
-    let sheets: Vec<(String, Vec<Sheet>)> = if use_frames {
-        p.sources
-            .iter()
+    let visual: Vec<(String, project::VisualNotes)> = p.main_sources().filter_map(|s| project::read_visual(&p, &s.id).map(|v| (s.id.clone(), v))).collect();
+    // With written notes for the clips, the planner doesn't need the images again.
+    let sheets: Vec<(String, Vec<Sheet>)> = if use_frames && visual.is_empty() {
+        p.main_sources()
             .map(|s| (s.id.clone(), util::read_json::<Vec<Sheet>>(&p.work_dir(&s.id).join("sheets.json")).unwrap_or_default()))
             .filter(|(_, v)| !v.is_empty())
             .collect()
@@ -452,11 +463,22 @@ pub async fn plan_edit(ctx: &Ctx, project_id: &str, request: Option<String>, bas
         library: &library,
         sheets: &sheets,
         stock_available: broll::stock_provider().is_some(),
+        photos: &p.photos,
+        visual: &visual,
         current: current_plan.as_ref(),
         request: request.as_deref(),
     });
     let engine = engine_for(&p);
-    ctx.stage(&format!("{} is editing ({} utterances)", engine.label(), utts.len()), base);
+    let shots = utts.iter().filter(|u| u.kind == "shot").count();
+    ctx.stage(
+        &format!(
+            "{} is editing ({} spoken parts{})",
+            engine.label(),
+            utts.len() - shots,
+            if shots > 0 { format!(", {shots} shots") } else { String::new() }
+        ),
+        base,
+    );
     let logs = p.dir().join("logs");
     std::fs::create_dir_all(&logs)?;
     let agent_dir = p.dir().join("work").join("agent");
@@ -498,11 +520,15 @@ pub async fn plan_edit(ctx: &Ctx, project_id: &str, request: Option<String>, bas
     };
     ctx.progress(base + span * 0.85, "Building the timeline");
     let durations: HashMap<String, f64> = p.sources.iter().filter_map(|s| s.info.as_ref().map(|i| (s.id.clone(), i.duration))).collect();
-    let lib_ids: HashSet<String> = library.iter().map(|l| l.id.clone()).collect();
+    let lib_ids: HashSet<String> = library.iter().map(|l| l.id.clone()).chain(p.photos.iter().map(|ph| ph.id.clone())).collect();
     let mut e = edit::resolve_plan(&plan, &utts, &durations, &lib_ids, cut_params(&style, &p));
     if e.clips.is_empty() {
         bail!("the AI's plan didn't keep any usable footage");
     }
+    if style.punch_in {
+        edit::apply_punch_ins(&mut e, &utts, 1.12);
+    }
+    append_outro(&p, &mut e).await;
     // Keep already-chosen B-roll when revising.
     if let Some(prev) = &previous {
         for b in e.broll.iter_mut() {
@@ -553,6 +579,263 @@ pub async fn plan_edit(ctx: &Ctx, project_id: &str, request: Option<String>, bas
     Ok(version)
 }
 
+/// Every edit ends with the project's outro clip (if one is set).
+async fn append_outro(p: &Project, e: &mut Edit) {
+    let Some(o) = p.outro() else { return };
+    let dur = match &o.info {
+        Some(i) => i.duration,
+        None => match media::probe(Path::new(&o.path)).await {
+            Ok(i) => {
+                let (id, i2) = (o.id.clone(), i.clone());
+                let _ = project::update(&p.id, |pp| {
+                    if let Some(s) = pp.sources.iter_mut().find(|s| s.id == id) {
+                        s.info = Some(i2);
+                        s.analyzed = true;
+                    }
+                    Ok(())
+                });
+                i.duration
+            }
+            Err(_) => return,
+        },
+    };
+    if dur <= 0.1 {
+        return;
+    }
+    let seg = e.segments.len();
+    e.segments.push(edit::Segment { label: "Outro".into(), reason: format!("Ends with {}", o.name) });
+    let id = format!("c{}", e.clips.len() + 1);
+    e.clips.push(edit::Clip { id, source: o.id.clone(), start: 0.0, end: dur, segment: seg, enabled: true, text: format!("♪ {}", o.name), zoom: 1.0 });
+}
+
+/// "Watching your footage": the engine looks at every clip's contact sheets (and
+/// the photos) and writes notes, so the editor knows what each shot shows.
+pub async fn watch_footage(ctx: &Ctx, project_id: &str, base: f64, span: f64) -> Result<()> {
+    let p = project::get(project_id)?;
+    let engine = engine_for(&p);
+    struct Item {
+        id: String,
+        name: String,
+        dur: f64,
+        sheets: Vec<Sheet>,
+        excerpt: String,
+    }
+    let mut todo: Vec<Item> = vec![];
+    for s in p.main_sources() {
+        let work = p.work_dir(&s.id);
+        if !s.analyzed || work.join("visual.json").exists() {
+            continue;
+        }
+        let sheets: Vec<Sheet> = util::read_json(&work.join("sheets.json")).unwrap_or_default();
+        if sheets.is_empty() {
+            continue;
+        }
+        let excerpt = project::read_utterances(&p, &s.id).iter().filter(|u| u.kind == "speech").map(|u| u.text.as_str()).collect::<Vec<_>>().join(" ");
+        todo.push(Item { id: s.id.clone(), name: s.name.clone(), dur: s.info.as_ref().map(|i| i.duration).unwrap_or(0.0), sheets, excerpt });
+    }
+    // Batches of up to ~9 sheets each.
+    let mut batches: Vec<Vec<Item>> = vec![];
+    let mut count = 0;
+    for it in todo {
+        if batches.is_empty() || count + it.sheets.len() > 9 {
+            batches.push(vec![]);
+            count = 0;
+        }
+        count += it.sheets.len();
+        batches.last_mut().unwrap().push(it);
+    }
+    let total = batches.len();
+    if total > 0 {
+        ctx.stage(&format!("Watching your footage ({} clips)", batches.iter().map(|b| b.len()).sum::<usize>()), base);
+    }
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let futs = batches.into_iter().map(|batch| {
+        let ctx = ctx.clone();
+        let engine = engine.clone();
+        let p = p.clone();
+        let done = done.clone();
+        async move {
+            let _slot = ctx.llm_slot().await?;
+            let input: Vec<(String, String, f64, Vec<(String, f64, f64)>, String)> = batch
+                .iter()
+                .map(|it| {
+                    let sh = it.sheets.iter().map(|s| (Path::new(&s.path).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default() + &format!(" ({})", it.id), s.start, s.end)).collect();
+                    (it.id.clone(), it.name.clone(), it.dur, sh, it.excerpt.clone())
+                })
+                .collect();
+            let images: Vec<PathBuf> = batch.iter().flat_map(|it| it.sheets.iter().map(|s| PathBuf::from(&s.path))).collect();
+            let ctx2 = ctx.clone();
+            let req = agent::Request {
+                prompt: prompts::visual_prompt(&input),
+                schema: prompts::visual_schema(),
+                cwd: p.dir().join("work"),
+                images,
+                log_path: None,
+                timeout: Duration::from_secs(20 * 60),
+            };
+            let res = agent::run_validated(&engine, req, &ctx.cancel, &move |m| ctx2.log(m), Ok).await;
+            match res {
+                Ok(v) => {
+                    for c in v["clips"].as_array().cloned().unwrap_or_default() {
+                        let id = c["id"].as_str().unwrap_or("").trim().to_string();
+                        let Some(it) = batch.iter().find(|i| i.id == id) else { continue };
+                        let mut notes: project::VisualNotes = serde_json::from_value(serde_json::json!({
+                            "summary": c["summary"],
+                            "moments": c["moments"],
+                        }))
+                        .unwrap_or_default();
+                        for m in notes.moments.iter_mut() {
+                            m.start = m.start.clamp(0.0, it.dur);
+                            m.end = m.end.clamp(m.start, it.dur);
+                        }
+                        let _ = util::write_json(&p.work_dir(&id).join("visual.json"), &notes);
+                    }
+                }
+                Err(e) if ctx.cancel.is_cancelled() => return Err(e),
+                Err(e) => ctx.log(&format!("info: Couldn't describe some clips ({e}); they'll be edited from the transcript only")),
+            }
+            let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            ctx.progress(base + span * 0.8 * n as f64 / total.max(1) as f64, &format!("Watched {n} of {total} batches of clips"));
+            Ok::<(), anyhow::Error>(())
+        }
+    });
+    for r in futures_util::future::join_all(futs).await {
+        r?;
+    }
+    describe_photos(ctx, project_id, base + span * 0.8, span * 0.2).await
+}
+
+/// Thumbnails, sizes and AI descriptions for the project's photos.
+async fn describe_photos(ctx: &Ctx, project_id: &str, base: f64, span: f64) -> Result<()> {
+    let p = project::get(project_id)?;
+    if p.photos.is_empty() {
+        return Ok(());
+    }
+    let ffmpeg = tools::ffmpeg()?;
+    let dir = p.dir().join("work").join("photos");
+    std::fs::create_dir_all(&dir)?;
+    // Thumbnails (and sizes) first.
+    let mut updates: Vec<(String, String, u32, u32)> = vec![];
+    let need: Vec<&project::Photo> = p.photos.iter().filter(|ph| ph.thumb.as_ref().map(|t| !Path::new(t).exists()).unwrap_or(true)).collect();
+    if !need.is_empty() {
+        ctx.stage(&format!("Preparing {} photos", need.len()), base);
+    }
+    for (i, ph) in need.iter().enumerate() {
+        ctx.check()?;
+        let thumb = dir.join(format!("{}.jpg", ph.id));
+        let _ = media::thumbnail(Path::new(&ph.path), 0.0, &thumb, 640).await;
+        let (w, h) = media::probe(Path::new(&ph.path)).await.map(|i| (i.width, i.height)).unwrap_or((0, 0));
+        if thumb.exists() {
+            updates.push((ph.id.clone(), thumb.to_string_lossy().to_string(), w, h));
+        }
+        if i % 10 == 0 {
+            ctx.progress(base + span * 0.4 * i as f64 / need.len() as f64, &format!("Preparing photos ({i}/{})", need.len()));
+        }
+    }
+    if !updates.is_empty() {
+        project::update(project_id, |pp| {
+            for (id, t, w, h) in &updates {
+                if let Some(ph) = pp.photos.iter_mut().find(|x| &x.id == id) {
+                    ph.thumb = Some(t.clone());
+                    ph.width = *w;
+                    ph.height = *h;
+                }
+            }
+            Ok(())
+        })?;
+    }
+    if !settings::get().use_frames {
+        return Ok(());
+    }
+    // Labelled grids of 12 photos for the engine.
+    let p = project::get(project_id)?;
+    let todo: Vec<&project::Photo> = p.photos.iter().filter(|ph| ph.description.is_empty() && ph.thumb.is_some()).collect();
+    if todo.is_empty() {
+        return Ok(());
+    }
+    ctx.stage(&format!("Looking at {} photos", todo.len()), base + span * 0.4);
+    let font = media::font_arg();
+    let mut grids: Vec<(PathBuf, Vec<(String, String)>)> = vec![];
+    for (gi, chunk) in todo.chunks(12).enumerate() {
+        let gdir = dir.join(format!("grid_{gi:02}"));
+        let _ = std::fs::remove_dir_all(&gdir);
+        std::fs::create_dir_all(&gdir)?;
+        for (k, ph) in chunk.iter().enumerate() {
+            let label = match &font {
+                Some(f) => format!(",drawtext=fontfile='{f}':text='{}':x=8:y=8:fontsize=26:fontcolor=white:box=1:boxcolor=black@0.7:boxborderw=5", ph.id),
+                None => String::new(),
+            };
+            let vf = format!("scale=384:288:force_original_aspect_ratio=decrease,pad=384:288:(ow-iw)/2:(oh-ih)/2:color=black{label}");
+            let out = gdir.join(format!("g_{k:03}.jpg")).to_string_lossy().to_string();
+            let _ = crate::proc::run_ok(
+                &ffmpeg,
+                &["-hide_banner", "-loglevel", "error", "-y", "-i", ph.thumb.as_deref().unwrap_or(""), "-vf", &vf, "-frames:v", "1", "-q:v", "5", &out],
+                crate::proc::RunOpts { cancel: Some(ctx.cancel.clone()), keep_bytes: 16 * 1024, ..Default::default() },
+            )
+            .await;
+        }
+        // Pad the last grid to 12 so the tile is complete.
+        for k in chunk.len()..12 {
+            let _ = std::fs::copy(gdir.join("g_000.jpg"), gdir.join(format!("g_{k:03}.jpg")));
+        }
+        let grid = dir.join(format!("grid_{gi:02}.jpg"));
+        let _ = crate::proc::run_ok(
+            &ffmpeg,
+            &[
+                "-hide_banner", "-loglevel", "error", "-y", "-framerate", "1", "-i",
+                &gdir.join("g_%03d.jpg").to_string_lossy(),
+                "-vf", "tile=4x3:padding=4:margin=4:color=0x111111", "-frames:v", "1", "-q:v", "5",
+                &grid.to_string_lossy(),
+            ],
+            crate::proc::RunOpts { cancel: Some(ctx.cancel.clone()), keep_bytes: 16 * 1024, ..Default::default() },
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&gdir);
+        if grid.exists() {
+            grids.push((grid, chunk.iter().map(|ph| (ph.id.clone(), ph.name.clone())).collect()));
+        }
+    }
+    let engine = engine_for(&p);
+    let mut described: Vec<(String, String)> = vec![];
+    for batch in grids.chunks(6) {
+        ctx.check()?;
+        let items: Vec<(String, String)> = batch.iter().flat_map(|(_, ids)| ids.clone()).collect();
+        let images: Vec<PathBuf> = batch.iter().map(|(g, _)| g.clone()).collect();
+        let _slot = ctx.llm_slot().await?;
+        let ctx2 = ctx.clone();
+        let req = agent::Request {
+            prompt: prompts::photos_prompt(&items),
+            schema: prompts::library_schema(),
+            cwd: dir.clone(),
+            images,
+            log_path: None,
+            timeout: Duration::from_secs(15 * 60),
+        };
+        match agent::run_validated(&engine, req, &ctx.cancel, &move |m| ctx2.log(m), Ok).await {
+            Ok(v) => {
+                for it in v["items"].as_array().cloned().unwrap_or_default() {
+                    if let (Some(id), Some(d)) = (it["id"].as_str(), it["description"].as_str()) {
+                        described.push((id.trim().to_string(), d.to_string()));
+                    }
+                }
+            }
+            Err(e) if ctx.cancel.is_cancelled() => return Err(e),
+            Err(e) => ctx.log(&format!("info: Couldn't describe some photos ({e})")),
+        }
+    }
+    if !described.is_empty() {
+        project::update(project_id, |pp| {
+            for (id, d) in &described {
+                if let Some(ph) = pp.photos.iter_mut().find(|x| &x.id == id) {
+                    ph.description = d.clone();
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 pub async fn fill_broll(ctx: &Ctx, project_id: &str, base: f64, span: f64) -> Result<(usize, usize)> {
     let p = project::get(project_id)?;
     let mut e = load_edit(&p, None)?;
@@ -561,7 +844,7 @@ pub async fn fill_broll(ctx: &Ctx, project_id: &str, base: f64, span: f64) -> Re
     }
     ctx.stage("Finding B-roll", base);
     let ctx2 = ctx.clone();
-    let (filled, empty) = broll::fill(&mut e, &p.broll_dir(), p.aspect == "9:16", &ctx.cancel, &move |f, m| {
+    let (filled, empty) = broll::fill(&mut e, &p.broll_dir(), p.aspect == "9:16", &p.photos, &ctx.cancel, &move |f, m| {
         ctx2.progress(base + f * span, m);
         ctx2.log(m);
     })
@@ -651,25 +934,45 @@ pub struct PipelineOpts {
 pub async fn run_pipeline(ctx: Ctx, project_id: String, opts: PipelineOpts) -> Result<Option<Value>> {
     let p = project::get(&project_id)?;
     let n = p.sources.len().max(1) as f64;
+    let mut failed = vec![];
     for (i, s) in p.sources.iter().enumerate() {
         ctx.check()?;
-        if s.analyzed && !opts.reanalyze && p.work_dir(&s.id).join("utterances.json").exists() {
+        if s.analyzed && !opts.reanalyze {
             continue;
         }
         let _slot = ctx.media_slot().await?;
-        analyze_source(&ctx, &project_id, &s.id, 0.6 * i as f64 / n, 0.6 / n, opts.reanalyze).await?;
+        match analyze_source(&ctx, &project_id, &s.id, 0.55 * i as f64 / n, 0.55 / n, opts.reanalyze).await {
+            Ok(()) => {}
+            Err(e) if ctx.cancel.is_cancelled() => return Err(e),
+            Err(e) => {
+                // One unreadable clip shouldn't sink a whole vlog.
+                ctx.log(&format!("info: Skipped {} – {e:#}", s.name));
+                failed.push(s.name.clone());
+            }
+        }
+    }
+    if !failed.is_empty() && failed.len() == p.sources.len() {
+        bail!("none of the videos could be analysed ({})", failed.join(", "));
     }
     ctx.check()?;
+    if settings::get().use_frames {
+        watch_footage(&ctx, &project_id, 0.55, 0.15).await?;
+    }
+    ctx.check()?;
+    let p = project::get(&project_id)?;
     if p.references.iter().any(|r| r.analysis.is_none()) {
         analyze_project_references(&ctx, &project_id).await?;
     }
     if opts.analyze_only {
         return Ok(None);
     }
-    let version = plan_edit(&ctx, &project_id, None, 0.7, 0.2).await?;
-    fill_broll(&ctx, &project_id, 0.9, 0.07).await?;
+    let version = plan_edit(&ctx, &project_id, None, 0.72, 0.2).await?;
+    fill_broll(&ctx, &project_id, 0.92, 0.05).await?;
     ctx.stage("Exporting timeline", 0.97);
     export_all(&project_id).await?;
+    if !failed.is_empty() {
+        ctx.log(&format!("info: These videos couldn't be read and were left out: {}", failed.join(", ")));
+    }
     ctx.project_changed(&project_id);
     Ok(Some(serde_json::json!({ "version": version })))
 }

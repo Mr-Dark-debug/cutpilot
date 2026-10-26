@@ -1,5 +1,5 @@
 import { open } from "@tauri-apps/plugin-dialog";
-import { ArrowUp, Film, Link2, Loader2, Music2, PanelRightClose, PanelRightOpen, Plus, RectangleVertical, X } from "lucide-react";
+import { ArrowUp, Clapperboard, Film, FolderOpen, Image, Link2, Loader2, Music2, PanelRightClose, PanelRightOpen, Plus, RectangleVertical, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { defaultEngine } from "../components/EnginePicker";
 import { EffortPicker, ModelPicker } from "../components/ModelPicker";
@@ -7,7 +7,7 @@ import { ProjectRow } from "../components/ProjectBits";
 import { StylePicker } from "../components/StylePicker";
 import { Button, Card, Input, Modal, Segmented, clsx } from "../components/ui";
 import { api, errorText } from "../lib/api";
-import { AUDIO_EXT, VIDEO_EXT, fileName, isVideo } from "../lib/format";
+import { AUDIO_EXT, IMAGE_EXT, VIDEO_EXT, fileName, isVideo } from "../lib/format";
 import { useStore, writeFlag } from "../lib/store";
 import type { EngineChoice } from "../lib/types";
 
@@ -32,6 +32,8 @@ export function Home() {
   const [files, setFiles] = useState<string[]>([]);
   const [refs, setRefs] = useState<string[]>([]);
   const [music, setMusic] = useState<string | null>(null);
+  const [photos, setPhotos] = useState<string[]>([]);
+  const [outro, setOutro] = useState<string | null>(null);
   const [brief, setBrief] = useState("");
   const [styleId, setStyleId] = useState(settings?.defaultStyleId || "talking-head");
   const [engine, setEngine] = useState<EngineChoice>(defaultEngine());
@@ -44,11 +46,30 @@ export function Home() {
 
   useEffect(() => {
     if (!dropped.length) return;
-    const vids = dropped.filter(isVideo);
-    if (vids.length) setFiles((f) => [...new Set([...f, ...vids])]);
-    if (vids.length < dropped.length) toast("Only video files can be dropped here", "info");
+    const paths = dropped;
     setDropped([]);
-  }, [dropped, setDropped, toast]);
+    // Folders are scanned for videos and photos; loose files are taken as they are.
+    api
+      .scanFolder(paths)
+      .then((scan) => addScan(scan, paths.length === 1 && !isVideo(paths[0])))
+      .catch(() => {
+        const vids = paths.filter(isVideo);
+        if (vids.length) setFiles((f) => [...new Set([...f, ...vids])]);
+      });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dropped, setDropped]);
+
+  const addScan = (scan: { videos: string[]; photos: string[]; audio: string[] }, folder: boolean) => {
+    if (!scan.videos.length && !scan.photos.length) {
+      toast("No videos or photos found there", "info");
+      return;
+    }
+    setFiles((f) => [...new Set([...f, ...scan.videos])]);
+    setPhotos((p) => [...new Set([...p, ...scan.photos])]);
+    // A folder of clips is one story, not a batch.
+    if (folder || scan.photos.length) setBatch(false);
+    if (folder) toast(`Added ${scan.videos.length} videos${scan.photos.length ? ` and ${scan.photos.length} photos` : ""}`, "ok");
+  };
 
   useEffect(() => {
     const st = styles.find((s) => s.id === styleId);
@@ -58,6 +79,18 @@ export function Home() {
   const pickVideos = async () => {
     const res = await open({ multiple: true, filters: [{ name: "Video", extensions: VIDEO_EXT }] });
     if (res) setFiles((f) => [...new Set([...f, ...(Array.isArray(res) ? res : [res])])]);
+  };
+  const pickFolder = async () => {
+    const res = await open({ directory: true, multiple: false });
+    if (typeof res === "string") addScan(await api.scanFolder([res]), true);
+  };
+  const pickPhotos = async () => {
+    const res = await open({ multiple: true, filters: [{ name: "Photos", extensions: IMAGE_EXT }] });
+    if (res) setPhotos((p) => [...new Set([...p, ...(Array.isArray(res) ? res : [res])])]);
+  };
+  const pickOutro = async () => {
+    const res = await open({ multiple: false, filters: [{ name: "Video", extensions: VIDEO_EXT }] });
+    if (typeof res === "string") setOutro(res);
   };
   const pickRef = async () => {
     const res = await open({ multiple: true, filters: [{ name: "Video", extensions: VIDEO_EXT }] });
@@ -76,8 +109,8 @@ export function Home() {
     }
     setBusy(true);
     try {
-      const args = { sources: files, references: refs, brief, styleId, engine, aspect, music };
-      if (files.length > 1 && batch) {
+      const args = { sources: files, references: refs, brief, styleId, engine, aspect, music, photos, outro };
+      if (files.length > 1 && batch && !photos.length) {
         const ps = await api.createBatch(args);
         toast(`Started ${ps.length} edits in parallel`, "ok");
         await loadProjects();
@@ -91,6 +124,8 @@ export function Home() {
       setRefs([]);
       setBrief("");
       setMusic(null);
+      setPhotos([]);
+      setOutro(null);
     } catch (e) {
       toast(errorText(e), "error");
     } finally {
@@ -119,11 +154,15 @@ export function Home() {
           <h1 className="mb-7 text-center text-[32px] leading-tight font-semibold tracking-tight">What are we editing today?</h1>
 
           <Card className="overflow-visible p-0">
-            {(files.length > 0 || refs.length > 0 || music) && (
-              <div className="flex flex-wrap gap-1.5 border-b border-line p-3">
-                {files.map((f) => (
-                  <Chip key={f} icon={<Film className="size-3.5 text-accent" />} label={fileName(f)} onRemove={() => setFiles(files.filter((x) => x !== f))} />
-                ))}
+            {(files.length > 0 || refs.length > 0 || music || photos.length > 0 || outro) && (
+              <div className="flex max-h-[180px] flex-wrap gap-1.5 overflow-auto border-b border-line p-3">
+                {files.length > 12 ? (
+                  <Chip icon={<Film className="size-3.5 text-accent" />} label={`${files.length} videos`} onRemove={() => setFiles([])} />
+                ) : (
+                  files.map((f) => <Chip key={f} icon={<Film className="size-3.5 text-accent" />} label={fileName(f)} onRemove={() => setFiles(files.filter((x) => x !== f))} />)
+                )}
+                {photos.length > 0 && <Chip icon={<Image className="size-3.5 text-amber-500" />} label={`${photos.length} photo${photos.length === 1 ? "" : "s"}`} onRemove={() => setPhotos([])} />}
+                {outro && <Chip icon={<Clapperboard className="size-3.5 text-rose-500" />} label={`Ends with · ${fileName(outro)}`} onRemove={() => setOutro(null)} />}
                 {refs.map((r) => (
                   <Chip key={r} icon={<Link2 className="size-3.5 text-sky-500" />} label={`Reference · ${r.startsWith("http") ? r : fileName(r)}`} onRemove={() => setRefs(refs.filter((x) => x !== r))} />
                 ))}
@@ -140,13 +179,22 @@ export function Home() {
               placeholder={
                 files.length
                   ? "How should it be edited? e.g. “Tight 10-minute cut, hook with the best moment, B-roll on every example, chapters.”"
-                  : "Drop videos anywhere, or click Add videos. Then describe the edit you want…"
+                  : "Drop videos or a whole folder anywhere, or click Add videos. Then describe the edit you want…"
               }
               className="block w-full resize-none bg-transparent px-4 pt-3.5 pb-2 text-[14px] leading-relaxed outline-none placeholder:text-faint"
             />
             <div className="flex items-center gap-0.5 px-2.5 pb-2.5">
               <button onClick={pickVideos} className={tool}>
                 <Plus className="size-3.5" /> Add videos
+              </button>
+              <button onClick={pickFolder} title="Add a whole folder of videos and photos" className="inline-flex size-8 items-center justify-center rounded-lg text-text-2 hover:bg-surface-3 hover:text-text">
+                <FolderOpen className="size-4" />
+              </button>
+              <button onClick={pickPhotos} title="Add photos" className="inline-flex size-8 items-center justify-center rounded-lg text-text-2 hover:bg-surface-3 hover:text-text">
+                <Image className="size-4" />
+              </button>
+              <button onClick={pickOutro} title="End the video with this clip (outro)" className="inline-flex size-8 items-center justify-center rounded-lg text-text-2 hover:bg-surface-3 hover:text-text">
+                <Clapperboard className="size-4" />
               </button>
               <button onClick={() => setRefOpen(true)} title="Add a reference video to match its style" className="inline-flex size-8 items-center justify-center rounded-lg text-text-2 hover:bg-surface-3 hover:text-text">
                 <Link2 className="size-4" />
@@ -172,7 +220,7 @@ export function Home() {
                 {files.length > 1 && batch ? files.length : null}
               </button>
             </div>
-            {files.length > 1 && (
+            {files.length > 1 && !photos.length && (
               <div className="flex items-center gap-3 border-t border-line px-4 py-2.5 text-[12.5px] text-muted">
                 <span>{files.length} videos:</span>
                 <Segmented

@@ -1,12 +1,12 @@
 import { open } from "@tauri-apps/plugin-dialog";
-import { AlertCircle, CheckCircle2, Film, Link2, Loader2, Music2, Plus, RefreshCw, Trash2, Wand2 } from "lucide-react";
+import { AlertCircle, CheckCircle2, Clapperboard, Film, FolderOpen, Image, Link2, Loader2, Music2, Plus, RefreshCw, Trash2, Wand2, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { EffortPicker, ModelPicker } from "../../components/ModelPicker";
 import { StylePicker } from "../../components/StylePicker";
 import { Thumb } from "../../components/ProjectBits";
 import { Badge, Button, Card, Field, IconButton, Input, Modal, Segmented, Textarea } from "../../components/ui";
 import { api, errorText } from "../../lib/api";
-import { AUDIO_EXT, VIDEO_EXT, fileName, fmtTime } from "../../lib/format";
+import { AUDIO_EXT, IMAGE_EXT, VIDEO_EXT, fileName, fmtTime } from "../../lib/format";
 import { useProjectJob, useStore } from "../../lib/store";
 import type { Project } from "../../lib/types";
 
@@ -19,6 +19,31 @@ export function FootageTab({ project }: { project: Project }) {
   const [refUrl, setRefUrl] = useState("");
 
   useEffect(() => setBrief(project.brief), [project.id, project.brief]);
+
+  const main = project.sources.filter((s) => s.role !== "outro");
+  const outro = project.sources.find((s) => s.role === "outro");
+  const photos = project.photos ?? [];
+  const guard = async (f: () => Promise<unknown>, done?: string) => {
+    try {
+      await f();
+      refreshProject(project.id);
+      if (done) toast(done);
+    } catch (e) {
+      toast(errorText(e), "error");
+    }
+  };
+  const addFolder = async () => {
+    const dir = await open({ directory: true, multiple: false });
+    if (typeof dir !== "string") return;
+    const scan = await api.scanFolder([dir]);
+    const have = new Set([...project.sources.map((s) => s.path), ...photos.map((p) => p.path)]);
+    const vids = scan.videos.filter((v) => !have.has(v));
+    const pics = scan.photos.filter((v) => !have.has(v));
+    await guard(async () => {
+      if (vids.length) await api.addSources(project.id, vids);
+      if (pics.length) await api.addPhotos(project.id, pics);
+    }, `Added ${vids.length} videos and ${pics.length} photos. Run the edit again to include them.`);
+  };
 
   const patch = async (p: Parameters<typeof api.updateProject>[1]) => {
     try {
@@ -43,7 +68,13 @@ export function FootageTab({ project }: { project: Project }) {
       <div className="space-y-5">
         <Card className="p-5">
           <div className="mb-4 flex items-center justify-between">
-            <div className="text-[14px] font-semibold">Footage</div>
+            <div className="text-[14px] font-semibold">
+              Footage <span className="font-normal text-muted">({main.length})</span>
+            </div>
+            <div className="flex-1" />
+            <Button size="sm" className="mr-1.5" icon={<FolderOpen className="size-3.5" />} onClick={addFolder}>
+              Add folder
+            </Button>
             <Button
               size="sm"
               icon={<Plus className="size-3.5" />}
@@ -58,8 +89,8 @@ export function FootageTab({ project }: { project: Project }) {
               Add videos
             </Button>
           </div>
-          <div className="space-y-2">
-            {project.sources.map((s) => (
+          <div className="max-h-[460px] space-y-2 overflow-auto">
+            {main.map((s) => (
               <div key={s.id} className="flex items-center gap-3 rounded-xl border border-line p-2.5">
                 <Thumb src={s.thumb} className="h-14 w-24 shrink-0 rounded-lg" />
                 <div className="min-w-0 flex-1">
@@ -80,7 +111,7 @@ export function FootageTab({ project }: { project: Project }) {
                 ) : (
                   <Badge>Not analysed</Badge>
                 )}
-                {project.sources.length > 1 && (
+                {main.length > 1 && (
                   <IconButton
                     label="Remove from project"
                     onClick={async () => {
@@ -98,6 +129,70 @@ export function FootageTab({ project }: { project: Project }) {
               </div>
             ))}
           </div>
+          <div className="mt-3 flex items-center gap-3 rounded-xl border border-dashed border-line p-2.5">
+            <Clapperboard className="ml-1 size-4 shrink-0 text-rose-500" />
+            <div className="min-w-0 flex-1 text-[12.5px]">
+              {outro ? (
+                <>
+                  <span className="font-semibold">Ends with</span> <span className="text-muted">{outro.name}</span>
+                </>
+              ) : (
+                <span className="text-muted">No outro. Pick a clip (e.g. a song or end card) that every edit should end with.</span>
+              )}
+            </div>
+            <Button
+              size="sm"
+              onClick={async () => {
+                const res = await open({ multiple: false, filters: [{ name: "Video", extensions: VIDEO_EXT }] });
+                if (typeof res === "string") guard(() => api.setOutro(project.id, res), "Outro set. It's added to the end of the next edit.");
+              }}
+            >
+              {outro ? "Change" : "Choose outro"}
+            </Button>
+            {outro && (
+              <IconButton label="Remove outro" onClick={() => guard(() => api.setOutro(project.id, null))}>
+                <X className="size-3.5" />
+              </IconButton>
+            )}
+          </div>
+        </Card>
+
+        <Card className="p-5">
+          <div className="mb-1 flex items-center justify-between">
+            <div className="text-[14px] font-semibold">
+              Photos <span className="font-normal text-muted">({photos.length})</span>
+            </div>
+            <Button
+              size="sm"
+              icon={<Image className="size-3.5" />}
+              onClick={async () => {
+                const res = await open({ multiple: true, filters: [{ name: "Photos", extensions: IMAGE_EXT }] });
+                if (res) guard(() => api.addPhotos(project.id, Array.isArray(res) ? res : [res]), "Added. The AI uses them as cut-aways on the next edit.");
+              }}
+            >
+              Add photos
+            </Button>
+          </div>
+          <p className="mb-3 text-[12.5px] text-muted">The AI looks at these and drops them in as quick cut-aways where they fit.</p>
+          {photos.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-line p-4 text-center text-[12.5px] text-muted">No photos.</div>
+          ) : (
+            <div className="grid max-h-[300px] grid-cols-6 gap-1.5 overflow-auto">
+              {photos.map((ph) => (
+                <div key={ph.id} className="group relative aspect-square overflow-hidden rounded-lg bg-surface-3" title={ph.description || ph.name}>
+                  <Thumb src={ph.thumb} className="h-full w-full" />
+                  <span className="absolute bottom-1 left-1 rounded bg-black/60 px-1 text-[10px] text-white">{ph.id}</span>
+                  <button
+                    onClick={() => guard(() => api.removePhoto(project.id, ph.id))}
+                    className="absolute top-1 right-1 hidden rounded bg-black/60 p-0.5 text-white group-hover:block"
+                    aria-label="Remove photo"
+                  >
+                    <X className="size-3" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
         </Card>
 
         <Card className="p-5">

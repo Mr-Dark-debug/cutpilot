@@ -163,7 +163,10 @@ pub fn fcpxml(project: &Project, edit: &Edit, tl: &Timeline, music: Option<(&str
             rt(clip_start, num, den),
             rt(c.frames_len, num, den),
         );
-        // DTD order: connected clips/titles first, then markers.
+        // DTD order: adjust-transform, then connected clips/titles, then markers.
+        if c.zoom > 1.001 {
+            let _ = writeln!(spine, r#"            <adjust-transform scale="{z:.3} {z:.3}"/>"#, z = c.zoom);
+        }
         let mut conn = String::new();
         let mut marks = String::new();
         // Converts a timeline frame inside this clip to the clip's local (asset) time.

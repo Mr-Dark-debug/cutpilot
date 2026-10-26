@@ -60,6 +60,7 @@ export function StoryPanel({ edit, timeline, sources, time, update, onSeek, sele
         end: u.end + 0.18,
         segment: anchor?.segment ?? 0,
         enabled: true,
+        zoom: 1,
         text: u.text,
       };
       clips.splice(idx + 1, 0, clip);

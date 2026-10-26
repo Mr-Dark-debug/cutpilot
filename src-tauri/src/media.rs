@@ -149,15 +149,26 @@ pub fn parse_timecode(tc: &str, fps: f64) -> f64 {
 }
 
 /// True if WebView2 can't be trusted to play/seek this file directly.
+static HEVC_PLAYBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The UI reports whether its WebView can play HEVC (Windows HEVC extension + GPU).
+pub fn set_hevc_playback(ok: bool) {
+    HEVC_PLAYBACK.store(ok, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn hevc_playback() -> bool {
+    HEVC_PLAYBACK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn needs_proxy(path: &Path, info: &MediaInfo) -> bool {
-    if !info.has_video {
+    if !info.has_video || info.is_image() {
         return false;
     }
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    let container_ok = matches!(ext.as_str(), "mp4" | "m4v" | "webm");
-    let codec_ok = matches!(info.vcodec.as_str(), "h264" | "vp8" | "vp9" | "av1");
+    let container_ok = matches!(ext.as_str(), "mp4" | "m4v" | "webm" | "mov");
+    let codec_ok = matches!(info.vcodec.as_str(), "h264" | "vp8" | "vp9" | "av1") || (info.vcodec == "hevc" && hevc_playback());
     let audio_ok = !info.has_audio || matches!(info.acodec.as_str(), "aac" | "mp3" | "opus" | "vorbis");
-    !(container_ok && codec_ok && audio_ok) || info.height > 1440
+    !(container_ok && codec_ok && audio_ok) || info.height > 2160
 }
 
 /// 16 kHz mono WAV for analysis/transcription; `limit` caps the length (seconds).
@@ -355,7 +366,7 @@ pub async fn detect_scenes(src: &Path, threshold: f64, limit: Option<f64>, cance
     Ok(cuts)
 }
 
-fn font_arg() -> Option<String> {
+pub fn font_arg() -> Option<String> {
     let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
     for f in ["arialbd.ttf", "arial.ttf", "segoeui.ttf"] {
         let p = PathBuf::from(&windir).join("Fonts").join(f);
@@ -376,6 +387,9 @@ pub struct Sheet {
 }
 
 /// Timestamped frame grids (4×3) covering the whole video, at most `max_sheets`.
+/// Timestamped frame grids (4×3) covering the whole video, at most `max_sheets`.
+/// Frames are grabbed with keyframe-only seeks, so a 4K clip costs a few seconds
+/// instead of a full decode.
 pub async fn contact_sheets(
     src: &Path,
     duration: f64,
@@ -383,41 +397,87 @@ pub async fn contact_sheets(
     max_sheets: usize,
     cancel: &CancellationToken,
 ) -> Result<Vec<Sheet>> {
+    const PER: usize = 12;
+    if out_dir.exists() {
+        let _ = std::fs::remove_dir_all(out_dir);
+    }
     std::fs::create_dir_all(out_dir)?;
     let ffmpeg = tools::ffmpeg()?;
-    let per = 12.0;
-    let step = (duration / (per * max_sheets as f64)).max(4.0);
-    let span = step * per;
-    let count = ((duration / span).ceil() as usize).max(1);
+    let sheets_n = ((duration / 120.0).ceil() as usize).clamp(1, max_sheets.max(1));
+    let n = sheets_n * PER;
+    let step = duration.max(0.1) / n as f64;
     let font = font_arg();
-    let mut sheets = vec![];
-    for k in 0..count {
+    let times: Vec<f64> = (0..n).map(|i| ((i as f64 + 0.5) * step).min((duration - 0.05).max(0.0))).collect();
+    let s = src.to_string_lossy().to_string();
+
+    // Grab frames, a few at a time.
+    for (ci, chunk) in times.chunks(4).enumerate() {
         if cancel.is_cancelled() {
             bail!("cancelled");
         }
-        let start = k as f64 * span;
-        let len = span.min(duration - start);
-        if len <= 0.2 {
-            break;
+        let futs = chunk.iter().enumerate().map(|(j, &t)| {
+            let idx = ci * 4 + j;
+            let out = out_dir.join(format!("f_{idx:03}.jpg")).to_string_lossy().to_string();
+            let label = match &font {
+                Some(f) => {
+                    let m = (t / 60.0).floor() as u64;
+                    let sec = (t % 60.0).floor() as u64;
+                    format!(",drawtext=fontfile='{f}':text='{m:02}\\:{sec:02}':x=8:y=8:fontsize=22:fontcolor=white:box=1:boxcolor=black@0.65:boxborderw=4")
+                }
+                None => String::new(),
+            };
+            let vf = format!("scale=384:-2{label}");
+            let ts = format!("{t:.3}");
+            let ffmpeg = ffmpeg.clone();
+            let s = s.clone();
+            let cancel = cancel.clone();
+            async move {
+                proc::run_ok(
+                    &ffmpeg,
+                    &["-hide_banner", "-loglevel", "error", "-y", "-skip_frame", "nokey", "-ss", &ts, "-i", &s, "-frames:v", "1", "-vf", &vf, "-q:v", "5", &out],
+                    proc::RunOpts { cancel: Some(cancel), keep_bytes: 16 * 1024, timeout: Some(std::time::Duration::from_secs(60)), ..Default::default() },
+                )
+                .await
+            }
+        });
+        futures_util::future::join_all(futs).await;
+    }
+    // Fill any frame that failed (e.g. a seek past the last keyframe) with its neighbour.
+    let mut last_ok: Option<PathBuf> = None;
+    for i in 0..n {
+        let f = out_dir.join(format!("f_{i:03}.jpg"));
+        if f.exists() {
+            last_ok = Some(f);
+        } else if let Some(prev) = &last_ok {
+            let _ = std::fs::copy(prev, &f);
         }
-        let out = out_dir.join(format!("sheet_{k:02}.jpg"));
-        let label = match &font {
-            Some(f) => format!(
-                ",drawtext=fontfile='{f}':text='%{{pts\\:hms\\:{start:.2}}}':x=8:y=8:fontsize=22:fontcolor=white:box=1:boxcolor=black@0.65:boxborderw=4"
-            ),
-            None => String::new(),
-        };
-        let vf = format!("fps=1/{step:.3},scale=384:-2{label},tile=4x3:padding=4:margin=4:color=0x111111");
-        let (s, o) = (src.to_string_lossy().to_string(), out.to_string_lossy().to_string());
-        let st = format!("{start:.3}");
-        let ln = format!("{len:.3}");
-        proc::run_ok(
-            &ffmpeg,
-            &["-hide_banner", "-loglevel", "error", "-y", "-ss", &st, "-t", &ln, "-i", &s, "-vf", &vf, "-frames:v", "1", "-q:v", "5", &o],
-            proc::RunOpts { cancel: Some(cancel.clone()), keep_bytes: 64 * 1024, ..Default::default() },
-        )
-        .await?;
-        sheets.push(Sheet { path: o, start, end: start + len, step });
+    }
+    if !out_dir.join("f_000.jpg").exists() {
+        // Nothing decoded with keyframe seeks; fall back to one normal grab.
+        thumbnail(src, (duration * 0.3).min(10.0), &out_dir.join("f_000.jpg"), 384).await?;
+        for i in 1..n {
+            let _ = std::fs::copy(out_dir.join("f_000.jpg"), out_dir.join(format!("f_{i:03}.jpg")));
+        }
+    }
+    let pattern = out_dir.join("f_%03d.jpg").to_string_lossy().to_string();
+    let out_pattern = out_dir.join("sheet_%02d.jpg").to_string_lossy().to_string();
+    proc::run_ok(
+        &ffmpeg,
+        &["-hide_banner", "-loglevel", "error", "-y", "-framerate", "1", "-i", &pattern, "-vf", "tile=4x3:padding=4:margin=4:color=0x111111", "-q:v", "5", "-start_number", "0", &out_pattern],
+        proc::RunOpts { cancel: Some(cancel.clone()), keep_bytes: 32 * 1024, ..Default::default() },
+    )
+    .await?;
+    for i in 0..n {
+        let _ = std::fs::remove_file(out_dir.join(format!("f_{i:03}.jpg")));
+    }
+    let mut sheets = vec![];
+    for k in 0..sheets_n {
+        let path = out_dir.join(format!("sheet_{k:02}.jpg"));
+        if path.exists() {
+            let first = times[k * PER];
+            let last = times[(k * PER + PER - 1).min(n - 1)];
+            sheets.push(Sheet { path: path.to_string_lossy().to_string(), start: (first - step / 2.0).max(0.0), end: (last + step / 2.0).min(duration), step });
+        }
     }
     Ok(sheets)
 }
@@ -430,12 +490,20 @@ pub async fn thumbnail(src: &Path, at: f64, out: &Path, width: u32) -> Result<()
     let (s, o) = (src.to_string_lossy().to_string(), out.to_string_lossy().to_string());
     let t = format!("{:.3}", at.max(0.0));
     let vf = format!("scale={width}:-2");
+    let mut args = vec!["-hide_banner", "-loglevel", "error", "-y"];
+    // No seek for the first frame: on a still image (JPEG photo) "-ss 0" makes
+    // ffmpeg 9 drop the only frame and silently write nothing.
+    if at > 0.0 {
+        args.extend(["-ss", t.as_str()]);
+    }
+    args.extend(["-i", s.as_str(), "-frames:v", "1", "-update", "1", "-vf", vf.as_str(), "-q:v", "4", o.as_str()]);
     let res = proc::run_ok(
         &ffmpeg,
-        &["-hide_banner", "-loglevel", "error", "-y", "-ss", &t, "-i", &s, "-frames:v", "1", "-vf", &vf, "-q:v", "4", &o],
+        &args,
         proc::RunOpts { keep_bytes: 32 * 1024, timeout: Some(std::time::Duration::from_secs(60)), ..Default::default() },
     )
-    .await;
+    .await
+    .and_then(|r| if out.exists() { Ok(r) } else { Err(anyhow::anyhow!("ffmpeg wrote no thumbnail for {s}")) });
     if res.is_err() && at > 0.0 {
         // Seeking past the end of short clips fails – fall back to the first frame.
         return Box::pin(thumbnail(src, 0.0, out, width)).await;

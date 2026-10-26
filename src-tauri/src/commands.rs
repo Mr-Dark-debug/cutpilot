@@ -119,6 +119,12 @@ pub struct NewProjectArgs {
     pub aspect: String,
     #[serde(default)]
     pub music: Option<String>,
+    /// Still photos from the shoot (B-roll).
+    #[serde(default)]
+    pub photos: Vec<String>,
+    /// Clip every edit ends with (e.g. an outro song video).
+    #[serde(default)]
+    pub outro: Option<String>,
 }
 
 fn spawn_pipeline(state: &AppState, p: &Project, opts: pipeline::PipelineOpts) -> String {
@@ -145,6 +151,8 @@ fn new_project(args: NewProjectArgs, name: String, sources: Vec<String>, batch: 
         engine: args.engine,
         aspect: args.aspect,
         batch_id: batch,
+        photos: args.photos,
+        outro: args.outro,
     })
     .map_err(e)?;
     if let Some(m) = args.music.filter(|m| !m.is_empty()) {
@@ -183,6 +191,8 @@ pub fn create_batch(state: State<AppState>, args: NewProjectArgs) -> R<Vec<Proje
             engine: args.engine.clone(),
             aspect: args.aspect.clone(),
             music: args.music.clone(),
+            photos: args.photos.clone(),
+            outro: args.outro.clone(),
         };
         let p = new_project(a, util::file_stem(&src), vec![src], Some(batch.clone()))?;
         spawn_pipeline(&state, &p, Default::default());
@@ -262,6 +272,91 @@ pub fn remove_source(id: String, source_id: String) -> R<Project> {
         Ok(())
     })
     .map_err(e)
+}
+
+#[tauri::command]
+pub fn add_photos(id: String, paths: Vec<String>) -> R<Project> {
+    project::update(&id, |p| {
+        project::add_photos_to(p, &paths);
+        Ok(())
+    })
+    .map_err(e)
+}
+
+#[tauri::command]
+pub fn remove_photo(id: String, photo_id: String) -> R<Project> {
+    project::update(&id, |p| {
+        p.photos.retain(|x| x.id != photo_id);
+        Ok(())
+    })
+    .map_err(e)
+}
+
+/// Sets the clip every edit ends with; `path: null` removes it.
+#[tauri::command]
+pub fn set_outro(id: String, path: Option<String>) -> R<Project> {
+    project::update(&id, |p| {
+        project::set_outro_on(p, path.filter(|x| !x.trim().is_empty()));
+        Ok(())
+    })
+    .map_err(e)
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderScan {
+    pub videos: Vec<String>,
+    pub photos: Vec<String>,
+    pub audio: Vec<String>,
+}
+
+/// Lists the videos, photos and audio inside folders (recursively), sorted by name
+/// – camera file names carry the recording time, so this is shooting order.
+#[tauri::command]
+pub fn scan_folder(paths: Vec<String>) -> FolderScan {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+        if depth > 6 {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, out, depth + 1);
+            } else {
+                out.push(p);
+            }
+        }
+    }
+    let mut files = vec![];
+    for p in &paths {
+        let path = Path::new(p);
+        if path.is_dir() {
+            walk(path, &mut files, 0);
+        } else if path.exists() {
+            files.push(path.to_path_buf());
+        }
+    }
+    files.sort_by_key(|f| f.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default());
+    let mut scan = FolderScan { videos: vec![], photos: vec![], audio: vec![] };
+    for f in files {
+        let s = f.to_string_lossy().to_string();
+        if util::is_video_ext(&f) {
+            scan.videos.push(s);
+        } else if util::is_image_ext(&f) {
+            scan.photos.push(s);
+        } else if util::is_audio_ext(&f) {
+            scan.audio.push(s);
+        }
+    }
+    scan
+}
+
+/// The UI tells the backend which codecs its WebView can play (so HEVC footage
+/// doesn't get a slow proxy when Windows can play it directly).
+#[tauri::command]
+pub fn set_playback_caps(hevc: bool) {
+    crate::media::set_hevc_playback(hevc);
 }
 
 #[tauri::command]

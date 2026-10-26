@@ -83,6 +83,10 @@ pub struct Style {
     pub icon: String,
     /// Group in the style picker (e.g. "YouTube", "Short-form", "Learning").
     pub category: String,
+    /// Offer footage without talking (scenery, action) to the AI as shots.
+    pub use_shots: bool,
+    /// Alternate a subtle zoom on jump cuts.
+    pub punch_in: bool,
     pub references: Vec<RefAnalysis>,
     pub updated: String,
 }
@@ -116,6 +120,8 @@ fn preset(
         color: color.into(),
         icon: icon.into(),
         category: category.into(),
+        use_shots: matches!(id, "vlog" | "travel" | "story" | "cooking" | "fitness" | "review" | "promo" | "shorts" | "gaming"),
+        punch_in: matches!(id, "talking-head" | "vlog" | "shorts" | "reaction" | "review" | "gaming" | "travel"),
         references: vec![],
         updated: String::new(),
     }
@@ -175,14 +181,15 @@ pub fn builtins() -> Vec<Style> {
             0.0,
             "16:9",
             r#"
-**Goal:** an enjoyable story of the day that feels personal and natural, not over-cut.
+**Goal:** an enjoyable story of the day that feels personal, funny and real – not over-polished.
 
 **Hook**
 - Tease the most interesting moment of the day in the first 10 seconds (a reveal, a reaction, a question), then go back to the start.
 
 **What to cut**
 - Repeated takes, boring logistics (walking, driving, waiting, setting up the camera), "uh, so yeah" endings and long silences.
-- Keep moments with emotion, humour, reactions and genuine conversation, even if imperfect.
+- Keep moments with emotion, humour, sarcasm, reactions and genuine conversation, even if imperfect – the raw personality is the point.
+- Talking can be in Hindi, English or a mix; keep the language as spoken.
 
 **Pacing**
 - Leave natural breathing room; don't jump-cut every pause. Speed things up in transitions, slow down for meaningful moments.
@@ -192,7 +199,8 @@ pub fn builtins() -> Vec<Style> {
 - Chapters for each part of the day if longer than ~5 minutes.
 
 **B-roll**
-- Use the B-roll library generously: establishing shots of places, details, food, hands, scenery between talking parts and as transitions between scenes.
+- Use shots (S ids) for establishing shots, food, scenery and the walk between places; use the photos and B-roll library for quick cut-aways.
+- Short, punchy montages of the best shots (Instagram-reel energy) work great as transitions between scenes and before the ending.
 
 **On-screen text**
 - Location and time titles ("Mumbai, 7 AM"), occasional funny captions. Keep it light.

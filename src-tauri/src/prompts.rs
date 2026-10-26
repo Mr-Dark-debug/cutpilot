@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use crate::broll::LibraryItem;
 use crate::edit::Plan;
 use crate::media::Sheet;
-use crate::project::{ChatMessage, Project};
+use crate::project::{ChatMessage, Photo, Project, VisualNotes};
 use crate::style::{RefAnalysis, Style};
 use crate::transcribe::Utterance;
 use crate::util::{clip_text, fmt_time};
@@ -18,6 +18,10 @@ pub struct PlanInput<'a> {
     /// (source id, sheets) – images the engine can look at.
     pub sheets: &'a [(String, Vec<Sheet>)],
     pub stock_available: bool,
+    /// Photos from the shoot (usable as B-roll by id).
+    pub photos: &'a [Photo],
+    /// What the AI saw in each clip (source id → notes).
+    pub visual: &'a [(String, VisualNotes)],
     /// For revisions: the current edit as a plan, and the request.
     pub current: Option<&'a Plan>,
     pub request: Option<&'a str>,
@@ -33,8 +37,9 @@ const RULES: &str = r#"## How the plan works
 - Usually keep source order. Reorder only for a hook (moving one strong line to the very start) or when the brief asks for it.
 - Never invent ids, never use an id twice, never split an utterance – keep or drop it whole.
 - `[non-speech sound …]` utterances are breaths, fillers or noise: drop them unless they are meaningful (e.g. laughter that lands a joke).
+- Ids starting with S are **shots**: footage with no talking (scenery, action, food, walking, reactions), described from the frames. Put them in `segments` like utterances to show that footage with its natural sound – for establishing shots, transitions between places, montages and to give talking parts room to breathe. Prefer shots marked ★ (highlights); avoid ones marked shaky/poor. Never pad the edit with long runs of boring shots.
 - Retakes: when the speaker repeats a sentence or restarts, keep only the best complete take (usually the last) and drop the stumbles and meta talk ("sorry", "let me start again", "wait").
-- `broll`: cut-aways placed over the speaker. `at` = utterance id where it starts, `offset` = seconds into that utterance, `duration` 2–6 s. `query` = a concrete, filmable stock-footage search in English (3–6 words, no brand names, no on-screen text). If a library clip fits, put its id (e.g. "L3") in `library`, otherwise null. Don't cover the first 3 seconds of the hook or the call to action with B-roll.
+- `broll`: cut-aways placed over the speaker. `at` = utterance id where it starts, `offset` = seconds into that utterance, `duration` 2–6 s. `query` = a concrete, filmable stock-footage search in English (3–6 words, no brand names, no on-screen text). If a library clip or a photo from the shoot fits, put its id (e.g. "L3" or "P12") in `library`, otherwise null. Don't cover the first 3 seconds of the hook or the call to action with B-roll.
 - `titles`: short on-screen text (max 6 words). kind = "title" for section titles, "lower_third" for names/intros, "callout" for key terms or numbers.
 - `chapters`: only if the finished video is longer than ~2 minutes; the first chapter starts at the first kept utterance. Short titles (2–5 words).
 - `youtube`: 3 title options (max 70 characters, curiosity + clarity, no clickbait lies), a description (2 short paragraphs, no chapter list – it is added automatically), 10–15 tags, and thumbnail text (max 4 words).
@@ -105,10 +110,30 @@ pub fn plan_prompt(input: &PlanInput) -> String {
     }
 
     let _ = writeln!(out, "\n## Footage");
-    for s in &p.sources {
+    for s in p.main_sources() {
         if let Some(i) = &s.info {
-            let _ = writeln!(out, "- {}: \"{}\", {} long, {}x{}", s.id, s.name, fmt_time(i.duration), i.width, i.height);
+            let notes = input.visual.iter().find(|(id, _)| id == &s.id).map(|(_, v)| v.summary.as_str()).unwrap_or("");
+            let _ = writeln!(
+                out,
+                "- {}: \"{}\", {} long, {}x{}{}",
+                s.id,
+                s.name,
+                fmt_time(i.duration),
+                i.width,
+                i.height,
+                if notes.is_empty() { String::new() } else { format!(" – {}", clip_text(notes, 260)) }
+            );
         }
+    }
+    if let Some(o) = p.outro() {
+        let len = o.info.as_ref().map(|i| i.duration).unwrap_or(0.0);
+        let _ = writeln!(
+            out,
+            "\n## Ending\nThe video ends with \"{}\" ({:.0} s), added automatically after your last segment – don't add it yourself. \
+             Build up to it: the last segment should flow into it (e.g. a short recap, a funny final moment or a quick montage of the best shots), \
+             and don't add a separate outro after the call to action.",
+            o.name, len
+        );
     }
 
     if !input.library.is_empty() {
@@ -118,7 +143,15 @@ pub fn plan_prompt(input: &PlanInput) -> String {
             let _ = writeln!(out, "- {}: {} ({:.1} s)", item.id, clip_text(&desc, 140), item.duration);
         }
     }
-    if !input.stock_available && input.library.is_empty() {
+    if !input.photos.is_empty() {
+        let _ = writeln!(out, "
+## Photos from the shoot (use as B-roll by id in `library`; 2–3 s each, great for montages)");
+        for ph in input.photos.iter().take(300) {
+            let d = if ph.description.is_empty() { ph.name.clone() } else { clip_text(&ph.description, 110) };
+            let _ = writeln!(out, "- {}: {}", ph.id, d);
+        }
+    }
+    if !input.stock_available && input.library.is_empty() && input.photos.is_empty() {
         let _ = writeln!(out, "\n(No B-roll source is connected yet; still suggest B-roll – it becomes timeline markers the creator can fill.)");
     }
 
@@ -135,9 +168,17 @@ pub fn plan_prompt(input: &PlanInput) -> String {
         }
     }
 
-    let _ = writeln!(out, "\n## Transcript (utterances)\nFormat: id [source start–end, length] (pause before) text");
+    let _ = writeln!(
+        out,
+        "\n## Transcript and shots\nFormat: id [source start–end, length] (pause before) text. S ids are shots (no talking) with a description of what's on screen."
+    );
     let mut prev: Option<&Utterance> = None;
     for u in input.utterances {
+        if u.kind == "shot" {
+            let _ = writeln!(out, "{} [{} {}–{}, {:.1}s] (shot) {}", u.id, u.source, fmt_time(u.start), fmt_time(u.end), u.end - u.start, u.text);
+            prev = Some(u);
+            continue;
+        }
         let pause = match prev {
             Some(pu) if pu.source == u.source => u.start - pu.end,
             _ => u.start,
@@ -232,4 +273,64 @@ pub fn library_schema() -> serde_json::Value {
         "properties": {"id": {"type": "string"}, "description": {"type": "string"}, "tags": {"type": "array", "items": {"type": "string"}}}
       }}}
     })
+}
+
+
+pub fn visual_prompt(sources: &[(String, String, f64, Vec<(String, f64, f64)>, String)]) -> String {
+    let mut out = String::from(
+        "You are logging raw footage for a video editor. For each clip below, contact sheets are attached: grids of frames, each labelled with its time (mm:ss) in that clip.\n\
+         For every clip write:\n\
+         - summary: one or two sentences – where we are, what happens, who is in it, the mood.\n\
+         - moments: consecutive time ranges (start/end in seconds, 3–30 s each) covering the whole clip, each with a concrete description of what is on screen \
+         (place, action, people, food, scenery, signs, camera movement), kind (talking, scenery, action, food, people, travel, funny, other), \
+         quality (great, ok or poor – poor = very shaky, blurry, dark or pointing at the ground) and highlight (true for the most watchable, \
+         beautiful or funny moments).\n\
+         The transcript excerpt shows what is being said (it may be Hindi, English or a mix).\n\nClips:\n",
+    );
+    for (id, name, dur, sheets, excerpt) in sources {
+        let _ = writeln!(out, "\n### {id} – \"{name}\", {:.0} s", dur);
+        for (file, a, b) in sheets {
+            let _ = writeln!(out, "- sheet {file}: {}–{}", fmt_time(*a), fmt_time(*b));
+        }
+        if !excerpt.trim().is_empty() {
+            let _ = writeln!(out, "- said: {}", clip_text(excerpt, 500));
+        }
+    }
+    out.push_str("\nReturn JSON {\"clips\": [{\"id\", \"summary\", \"moments\": [...]}]} with one entry per clip id above.");
+    out
+}
+
+pub fn visual_schema() -> serde_json::Value {
+    serde_json::json!({
+      "type": "object", "additionalProperties": false, "required": ["clips"],
+      "properties": {"clips": {"type": "array", "items": {
+        "type": "object", "additionalProperties": false, "required": ["id", "summary", "moments"],
+        "properties": {
+          "id": {"type": "string"},
+          "summary": {"type": "string"},
+          "moments": {"type": "array", "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["start", "end", "description", "kind", "quality", "highlight"],
+            "properties": {
+              "start": {"type": "number"},
+              "end": {"type": "number"},
+              "description": {"type": "string"},
+              "kind": {"type": "string"},
+              "quality": {"type": "string", "enum": ["great", "ok", "poor"]},
+              "highlight": {"type": "boolean"}
+            }}}
+        }}}}
+    })
+}
+
+pub fn photos_prompt(items: &[(String, String)]) -> String {
+    let mut out = String::from(
+        "You are tagging photos from a shoot for a video editor. Each attached image is a grid of photos; every photo is labelled with its id (P…). \
+         For each id write a short, concrete description of what it shows (place, people, food, signs, mood) and whether it's a strong shot.\n\nPhotos in these grids:\n",
+    );
+    for (id, name) in items {
+        let _ = writeln!(out, "- {id}: {name}");
+    }
+    out.push_str("\nReturn JSON {\"items\": [{\"id\", \"description\", \"tags\"}]} with one entry per photo id.");
+    out
 }

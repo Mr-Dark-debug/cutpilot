@@ -79,6 +79,24 @@ export interface Source {
   thumb: string | null;
   analyzed: boolean;
   language: string;
+  /** "" for footage, "outro" for the clip every edit ends with. */
+  role: string;
+}
+
+export interface Photo {
+  id: string;
+  path: string;
+  name: string;
+  width: number;
+  height: number;
+  thumb: string | null;
+  description: string;
+}
+
+export interface FolderScan {
+  videos: string[];
+  photos: string[];
+  audio: string[];
 }
 
 export interface RefMetrics {
@@ -167,6 +185,7 @@ export interface Project {
   updated: string;
   dir: string;
   sources: Source[];
+  photos: Photo[];
   references: Reference[];
   brief: string;
   styleId: string;
@@ -194,6 +213,8 @@ export interface Clip {
   segment: number;
   enabled: boolean;
   text: string;
+  /** Punch-in zoom; 1 (or 0 in older edits) means none. */
+  zoom: number;
 }
 
 export interface Asset {
@@ -270,6 +291,7 @@ export interface TlClip {
   srcOut: number;
   start: number;
   end: number;
+  zoom: number;
 }
 
 export interface TlBroll {
