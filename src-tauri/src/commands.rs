@@ -302,6 +302,35 @@ pub fn set_outro(id: String, path: Option<String>) -> R<Project> {
     .map_err(e)
 }
 
+#[tauri::command]
+pub async fn add_tracks(id: String, paths: Vec<String>) -> R<Project> {
+    let mut tracks = vec![];
+    for path in paths {
+        let info = crate::media::probe(Path::new(&path)).await.map_err(e)?;
+        tracks.push(project::Track { path, duration: info.duration, ..Default::default() });
+    }
+    project::update(&id, |p| {
+        project::add_tracks_to(p, tracks);
+        Ok(())
+    })
+    .map_err(e)
+}
+
+#[tauri::command]
+pub fn update_track(id: String, track_id: String, description: Option<String>, remove: Option<bool>) -> R<Project> {
+    project::update(&id, |p| {
+        if remove.unwrap_or(false) {
+            p.music_tracks.retain(|t| t.id != track_id);
+        } else if let Some(t) = p.music_tracks.iter_mut().find(|t| t.id == track_id) {
+            if let Some(d) = &description {
+                t.description = d.clone();
+            }
+        }
+        Ok(())
+    })
+    .map_err(e)
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FolderScan {
@@ -560,33 +589,53 @@ pub fn render_video(state: State<AppState>, id: String, opts: render::RenderOpts
 
 #[tauri::command]
 pub async fn send_to_resolve(id: String) -> R<resolve::SendResult> {
-    let items = pipeline::export_all(&id).await.map_err(e)?;
+    pipeline::export_all(&id).await.map_err(e)?;
     let p = project::get(&id).map_err(e)?;
-    let ed = pipeline::load_edit(&p, None).map_err(e)?;
-    let tl = pipeline::compute_timeline(&p, &ed);
-    let fcp = items.iter().find(|i| i.kind == "fcpxml").map(|i| PathBuf::from(&i.path)).ok_or("export failed")?;
-    let srt = items.iter().find(|i| i.kind == "srt").map(|i| PathBuf::from(&i.path));
-    let mut media: Vec<String> = p.sources.iter().map(|s| s.path.clone()).collect();
-    for b in &tl.broll {
-        if let Some(a) = &b.asset {
-            if !media.contains(&a.path) {
-                media.push(a.path.clone());
+    let current = p.current_edit.ok_or("this project has no edit yet")?;
+    // Every version becomes its own timeline; the current one opens first.
+    let mut versions: Vec<u32> = p.edits.iter().map(|m| m.version).collect();
+    versions.sort_by_key(|v| (*v != current, std::cmp::Reverse(*v)));
+    let mut timelines = vec![];
+    let mut media: Vec<String> = p.sources.iter().filter(|s| s.role != "outro").map(|s| s.path.clone()).collect();
+    let add = |m: &str, media: &mut Vec<String>| {
+        if !m.is_empty() && !media.iter().any(|x| x == m) {
+            media.push(m.to_string());
+        }
+    };
+    let mut size = (1920, 1080);
+    let mut fps = (30, 1);
+    for v in versions {
+        let Ok(ed) = pipeline::load_edit(&p, Some(v)) else { continue };
+        let tl = pipeline::compute_timeline(&p, &ed);
+        if v == current {
+            size = (tl.width, tl.height);
+            fps = (tl.fps_num, tl.fps_den);
+        }
+        for b in &tl.broll {
+            if let Some(a) = &b.asset {
+                add(&a.path, &mut media);
             }
         }
+        for a in &tl.audio {
+            add(&a.path, &mut media);
+        }
+        let base = p.exports_dir().join(format!("{}-v{}", util::slugify(&p.name), v));
+        for kind in ["music", "song", "sfx"] {
+            let stem = PathBuf::from(format!("{}-{kind}.m4a", base.to_string_lossy()));
+            if stem.exists() {
+                add(&stem.to_string_lossy(), &mut media);
+            }
+        }
+        timelines.push(resolve::HandoffTimeline {
+            name: format!("{} v{}", p.name, v),
+            file: base.with_extension("fcpxml"),
+            srt: Some(base.with_extension("srt")).filter(|s| s.exists()),
+        });
     }
     if let Some(m) = &p.music {
-        media.push(m.clone());
+        add(m, &mut media);
     }
-    resolve::send(resolve::Handoff {
-        project_name: &p.name,
-        timeline_name: &format!("{} v{}", p.name, ed.version),
-        timeline: &fcp,
-        srt: srt.as_deref(),
-        media,
-        fps: (tl.fps_num, tl.fps_den),
-        size: (tl.width, tl.height),
-    })
-    .map_err(e)
+    resolve::send(resolve::Handoff { project_name: &p.name, timelines, media, fps, size }).map_err(e)
 }
 
 // ------------------------------------------------------------------ styles

@@ -28,6 +28,8 @@ pub struct MediaInfo {
     pub rotation: i32,
     /// Embedded start timecode in seconds (camera files), 0 if none.
     pub timecode: f64,
+    /// The timecode as written in the file ("12:08:00;32"), "" if none.
+    pub timecode_text: String,
 }
 
 impl MediaInfo {
@@ -133,19 +135,28 @@ pub async fn probe(path: &Path) -> Result<MediaInfo> {
     });
     if let Some(tc) = tc {
         info.timecode = parse_timecode(&tc, info.fps());
+        info.timecode_text = tc;
     }
     Ok(info)
 }
 
-/// "HH:MM:SS:FF" (or ';' for drop-frame) → seconds.
+/// "HH:MM:SS:FF" (or "HH:MM:SS;FF" for drop-frame) → seconds.
 pub fn parse_timecode(tc: &str, fps: f64) -> f64 {
-    let parts: Vec<f64> = tc.split([':', ';', '.']).filter_map(|p| p.trim().parse().ok()).collect();
-    if parts.len() != 4 {
+    let parts: Vec<i64> = tc.split([':', ';', '.']).filter_map(|p| p.trim().parse().ok()).collect();
+    if parts.len() != 4 || fps <= 0.0 {
         return 0.0;
     }
-    let nominal = fps.round().max(1.0);
-    let total_frames = ((parts[0] * 3600.0 + parts[1] * 60.0 + parts[2]) * nominal + parts[3]).max(0.0);
-    total_frames / nominal * (nominal / fps)
+    let nominal = fps.round().max(1.0) as i64;
+    let mut frames = (parts[0] * 3600 + parts[1] * 60 + parts[2]) * nominal + parts[3];
+    // Drop-frame (29.97/59.94): frame numbers 0..1 (or 0..3) are skipped every
+    // minute except every tenth, so the label runs ahead of the real frame count.
+    let ntsc = (fps - fps.round()).abs() > 0.01;
+    if tc.contains(';') && ntsc && nominal % 30 == 0 {
+        let drop = 2 * nominal / 30;
+        let minutes = parts[0] * 60 + parts[1];
+        frames -= drop * (minutes - minutes / 10);
+    }
+    frames.max(0) as f64 / fps
 }
 
 /// True if WebView2 can't be trusted to play/seek this file directly.

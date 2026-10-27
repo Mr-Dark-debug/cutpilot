@@ -13,6 +13,16 @@ Vlogs and long, multi-clip shoots.
 - **Punch-ins:** talking-head, vlog, Shorts, reaction, review, gaming and travel styles alternate a subtle zoom on jump cuts. They render, show in the preview and carry over to Resolve/Premiere/FCP as a transform.
 - **Faster with phone and action-cam footage:** no slow proxy copies for 4K HEVC when Windows can play it (HEVC Video Extension), no scene detection pass, and the preview loads only the clips it's about to play.
 - A clip that can't be read is skipped (and listed) instead of stopping the whole edit.
+- **Story-first editing:** the AI is told to set every scene up, let sentences, jokes and stories finish, keep questions with their answers and bridge jumps between places. Continuing sentences are marked in the transcript, and long first cuts get an automatic **review pass**: the AI reads its own cut (with what was dropped at every cut) and fixes context gaps.
+- **Meme moments and sound design:** punch-in zooms, meme captions and a built-in sound-effect library (whoosh, swoosh, boom, bonk, pop, ding, riser, shutter, glitch, slide whistle, sad trombone, crickets, record scratch, tada), all generated locally.
+- **Music tracks:** add your own tracks (e.g. from Google Flow Music) with a mood note; the AI places them under the scenes that fit, and they duck under talking.
+- **A real ending:** the outro song fades in under the last lines and ends with the video; the AI picks a montage of the best shots that is cut to the song's beat; an end card (with a bouncing "see you all again" note and room for YouTube's end screen) closes the video.
+- **Photo collages:** photos are used sparingly and shown as collages of 2–4 prints over a blurred background.
+- **Hinglish captions:** Hindi speech is written in English letters (AI transliteration with a built-in fallback), for captions, SRT and the AI's transcript.
+- **Titles** are plain white text with a soft shadow (no dark box) in renders, the preview and Resolve, where they stay editable text.
+- **DaVinci Resolve import fixed:** Workspace ▸ Scripts ▸ CutPilot Import did nothing in Resolve 21 (the script couldn't reach Resolve). It now imports every version of the edit as its own timeline, with music, the ending song and sound effects on their own audio tracks, and writes a result file.
+- **Fixed: wrong footage in Resolve** for cameras that record drop-frame timecode (DJI, many phones at 29.97/59.94 fps): clips were shifted by up to a minute or showed as offline.
+- Music, sound effects and the ending song play in the in-app preview, and a new Music · FX lane shows them on the timeline.
 
 ## 1.1.0
 

@@ -184,6 +184,45 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player({ project,
     return () => v.removeEventListener("loadedmetadata", sync);
   }, [overlay, syncBroll]);
 
+  // Music, the closing song and sound effects play alongside (approximate mix:
+  // music sits low, the song is louder, effects are short accents).
+  const audios = useRef<Record<string, HTMLAudioElement>>({});
+  useEffect(() => {
+    let raf = 0;
+    const cues = timeline.audio ?? [];
+    const tick = () => {
+      raf = requestAnimationFrame(tick);
+      const st = state.current;
+      for (const a of cues) {
+        const inside = st.t >= a.start - 0.05 && st.t < a.end;
+        let el = audios.current[a.id];
+        if (!inside || !st.playing || muted) {
+          if (el && !el.paused) el.pause();
+          continue;
+        }
+        if (!el) {
+          el = new Audio(fileSrc(a.path));
+          el.preload = "auto";
+          audios.current[a.id] = el;
+        }
+        const base = a.kind === "song" ? 0.6 : a.kind === "sfx" ? 0.55 : 0.22;
+        const fadeIn = a.fadeIn > 0 ? Math.min(1, (st.t - a.start) / a.fadeIn) : 1;
+        const fadeOut = a.fadeOut > 0 ? Math.min(1, (a.end - st.t) / a.fadeOut) : 1;
+        el.volume = Math.max(0, Math.min(1, base * Math.pow(10, a.gainDb / 20) * fadeIn * fadeOut));
+        const len = a.fileDuration > 0.1 ? a.fileDuration : Infinity;
+        const want = (a.srcIn + (st.t - a.start)) % len;
+        if (Math.abs(el.currentTime - want) > 0.3) el.currentTime = want;
+        if (el.paused) el.play().catch(() => {});
+      }
+    };
+    raf = requestAnimationFrame(tick);
+    const els = audios.current;
+    return () => {
+      cancelAnimationFrame(raf);
+      for (const el of Object.values(els)) el.pause();
+    };
+  }, [timeline.audio, muted]);
+
   const title = timeline.titles.find((x) => t >= x.start && t < x.end);
   const caption = cc ? timeline.captions.find((x) => t >= x.start && t < x.end) : undefined;
   // Only the playing source and the next couple are mounted: a vlog can have
@@ -211,7 +250,7 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player({ project,
                 src={fileSrc(s.proxy || s.path)}
                 preload="auto"
                 playsInline
-                muted={muted}
+                muted={muted || (s.id === active && (clips[ci]?.gainDb ?? 0) <= -50)}
                 onLoadedData={() => {
                   setReady(true);
                   // Mounted late (after a seek far ahead): bring it to the right frame.
@@ -239,13 +278,19 @@ export const Player = forwardRef<PlayerHandle, Props>(function Player({ project,
               <div
                 className={clsx(
                   "pointer-events-none absolute right-0 left-0 flex justify-center px-6",
-                  title.kind === "lower_third" ? "bottom-[16%]" : title.kind === "callout" ? "bottom-[24%]" : "top-1/2 -translate-y-1/2",
+                  title.kind === "lower_third"
+                    ? "bottom-[14%]"
+                    : title.kind === "callout"
+                      ? "bottom-[22%]"
+                      : title.kind === "meme"
+                        ? "top-[12%]"
+                        : "top-1/2 -translate-y-1/2",
                 )}
               >
                 <span
                   className={clsx(
-                    "rounded-lg bg-black/55 px-4 py-2 text-center font-bold text-white shadow-lg",
-                    title.kind === "title" ? "text-[clamp(18px,3.4vw,40px)]" : "text-[clamp(14px,2vw,24px)]",
+                    "text-center font-bold text-white [text-shadow:2px_2px_4px_rgba(0,0,0,0.6)]",
+                    title.kind === "title" || title.kind === "meme" ? "text-[clamp(18px,3.6vw,44px)]" : "text-[clamp(14px,2vw,24px)]",
                   )}
                 >
                   {title.text}

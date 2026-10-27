@@ -662,3 +662,125 @@ mod tests {
         assert_eq!(utts[1].kind, "sound");
     }
 }
+
+/// True if the text contains Devanagari.
+pub fn has_devanagari(text: &str) -> bool {
+    text.chars().any(|c| ('\u{0900}'..='\u{097F}').contains(&c))
+}
+
+/// Rule-based Devanagari → Hinglish (used when the AI transliteration isn't
+/// available): consonants carry an inherent "a" that is dropped at the end of a
+/// word, the way Hindi is usually written in English letters.
+pub fn devanagari_to_latin(word: &str) -> String {
+    fn consonant(c: char) -> Option<&'static str> {
+        Some(match c {
+            'क' => "k", 'ख' => "kh", 'ग' => "g", 'घ' => "gh", 'ङ' => "n",
+            'च' => "ch", 'छ' => "chh", 'ज' => "j", 'झ' => "jh", 'ञ' => "n",
+            'ट' => "t", 'ठ' => "th", 'ड' => "d", 'ढ' => "dh", 'ण' => "n",
+            'त' => "t", 'थ' => "th", 'द' => "d", 'ध' => "dh", 'न' => "n",
+            'प' => "p", 'फ' => "ph", 'ब' => "b", 'भ' => "bh", 'म' => "m",
+            'य' => "y", 'र' => "r", 'ल' => "l", 'व' => "v", 'श' => "sh",
+            'ष' => "sh", 'स' => "s", 'ह' => "h", 'ळ' => "l",
+            '\u{0958}' => "q",
+            '\u{0959}' => "kh",
+            '\u{095A}' => "g",
+            '\u{095B}' => "z",
+            '\u{095C}' => "d",
+            '\u{095D}' => "rh",
+            '\u{095E}' => "f",
+            '\u{095F}' => "y",
+            _ => return None,
+        })
+    }
+    fn vowel(c: char) -> Option<&'static str> {
+        Some(match c {
+            'अ' => "a", 'आ' => "aa", 'इ' => "i", 'ई' => "ee", 'उ' => "u", 'ऊ' => "oo",
+            'ऋ' => "ri", 'ए' => "e", 'ऐ' => "ai", 'ओ' => "o", 'औ' => "au", 'ऑ' => "o", 'ऍ' => "e",
+            _ => return None,
+        })
+    }
+    fn matra(c: char) -> Option<&'static str> {
+        Some(match c {
+            'ा' => "aa", 'ि' => "i", 'ी' => "ee", 'ु' => "u", 'ू' => "oo", 'ृ' => "ri",
+            'े' => "e", 'ै' => "ai", 'ो' => "o", 'ौ' => "au", 'ॉ' => "o", 'ॅ' => "e",
+            _ => return None,
+        })
+    }
+    // Normalise nukta forms written as two code points.
+    let chars: Vec<char> = word.chars().collect();
+    let mut cs: Vec<char> = vec![];
+    for &c in &chars {
+        if c == '\u{093C}' {
+            if let Some(prev) = cs.pop() {
+                cs.push(match prev {
+                    'क' => '\u{0958}',
+                    'ख' => '\u{0959}',
+                    'ग' => '\u{095A}',
+                    'ज' => '\u{095B}',
+                    'ड' => '\u{095C}',
+                    'ढ' => '\u{095D}',
+                    'फ' => '\u{095E}',
+                    'य' => '\u{095F}',
+                    p => p,
+                });
+            }
+            continue;
+        }
+        cs.push(c);
+    }
+    // (text, is_inherent_a) pieces so final schwa can be dropped.
+    let mut out: Vec<(String, bool)> = vec![];
+    let mut i = 0;
+    while i < cs.len() {
+        let c = cs[i];
+        if let Some(k) = consonant(c) {
+            out.push((k.to_string(), false));
+            match cs.get(i + 1).copied() {
+                Some('्') => i += 1,
+                Some(m) if matra(m).is_some() => {
+                    out.push((matra(m).unwrap().to_string(), false));
+                    i += 1;
+                }
+                _ => out.push(("a".into(), true)),
+            }
+        } else if let Some(v) = vowel(c) {
+            out.push((v.to_string(), false));
+        } else if c == 'ं' || c == 'ँ' {
+            out.push(("n".into(), false));
+        } else if c == 'ः' {
+            out.push(("h".into(), false));
+        } else if c == '।' || c == '॥' {
+            out.push((".".into(), false));
+        } else if ('०'..='९').contains(&c) {
+            out.push(((c as u32 - '०' as u32).to_string(), false));
+        } else if c != '्' {
+            out.push((c.to_string(), false));
+        }
+        i += 1;
+    }
+    // Drop the inherent "a" at the end of the word (but keep it in one-letter words).
+    let letters = out.iter().filter(|p| !p.1).count();
+    if let Some(pos) = out.iter().rposition(|p| p.1) {
+        let trailing_letters = out[pos + 1..].iter().any(|p| p.0.chars().any(|c| c.is_alphanumeric()));
+        if !trailing_letters && letters > 1 {
+            out.remove(pos);
+        }
+    }
+    out.into_iter().map(|p| p.0).collect()
+}
+
+#[cfg(test)]
+mod latin_tests {
+    use super::*;
+
+    #[test]
+    fn hindi_words_become_hinglish() {
+        assert_eq!(devanagari_to_latin("चलो"), "chalo");
+        assert_eq!(devanagari_to_latin("भई,"), "bhaee,");
+        assert_eq!(devanagari_to_latin("कर"), "kar");
+        assert_eq!(devanagari_to_latin("हूँ"), "hoon");
+        assert_eq!(devanagari_to_latin("क्या"), "kyaa");
+        assert!(has_devanagari("ok चलो"));
+        assert!(!has_devanagari("hello"));
+    }
+}

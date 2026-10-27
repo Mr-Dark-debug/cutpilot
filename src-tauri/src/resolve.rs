@@ -2,7 +2,7 @@
 //! CutPilot installs a menu script (Workspace ▸ Scripts ▸ CutPilot Import) that
 //! reads a hand-off file and imports the media, timeline and captions.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{anyhow, Result};
 use serde::Serialize;
@@ -11,59 +11,7 @@ use crate::{tools, util};
 
 const SCRIPT_NAME: &str = "CutPilot Import.lua";
 
-const SCRIPT: &str = r#"-- CutPilot Import
--- Imports the timeline CutPilot last sent to Resolve (media, timeline, captions).
-local handoffPath = os.getenv("LOCALAPPDATA") .. "\\com.mrdarkdebug.cutpilot\\resolve_handoff.lua"
-local ok, h = pcall(dofile, handoffPath)
-if not ok or type(h) ~= "table" then
-  print("CutPilot: nothing to import yet. Click 'Send to Resolve' in CutPilot first.")
-  return
-end
-
-local resolve = Resolve()
-local pm = resolve:GetProjectManager()
-local project = pm:GetCurrentProject()
-
-local function isEmpty(p)
-  if p == nil then return false end
-  local clips = p:GetMediaPool():GetRootFolder():GetClipList()
-  local n = 0
-  for _ in pairs(clips or {}) do n = n + 1 end
-  return p:GetTimelineCount() == 0 and n == 0
-end
-
--- Frame rate can only be set on an empty project, so use a fresh one when needed.
-if not isEmpty(project) then
-  project = pm:CreateProject(h.projectName) or pm:CreateProject(h.projectName .. " " .. os.time())
-end
-if not project then
-  print("CutPilot: could not create a project. Close the current project and try again.")
-  return
-end
-project:SetSetting("timelineFrameRate", h.fps)
-project:SetSetting("timelineResolutionWidth", h.width)
-project:SetSetting("timelineResolutionHeight", h.height)
-
-local mp = project:GetMediaPool()
-local root = mp:GetRootFolder()
-local bin = mp:AddSubFolder(root, h.bin) or root
-mp:SetCurrentFolder(bin)
-mp:ImportMedia(h.media)
-
-local tl = mp:ImportTimelineFromFile(h.timeline, { timelineName = h.timelineName, importSourceClips = false, sourceClipsFolders = { bin } })
-if not tl then
-  tl = mp:ImportTimelineFromFile(h.timeline, { timelineName = h.timelineName })
-end
-if h.srt then mp:ImportMedia({ h.srt }) end
-
-if tl then
-  project:SetCurrentTimeline(tl)
-  resolve:OpenPage("edit")
-  print("CutPilot: imported '" .. h.timelineName .. "'. Captions (SRT) are in the '" .. h.bin .. "' bin – drag them onto the timeline.")
-else
-  print("CutPilot: timeline import failed. Use File > Import > Timeline and pick: " .. h.timeline)
-end
-"#;
+const SCRIPT: &str = include_str!("resolve_import.lua");
 
 fn script_dir() -> Option<PathBuf> {
     // Per-user scripts folder (no admin rights needed).
@@ -106,11 +54,16 @@ pub struct SendResult {
     pub timeline: String,
 }
 
+pub struct HandoffTimeline {
+    pub name: String,
+    pub file: PathBuf,
+    pub srt: Option<PathBuf>,
+}
+
 pub struct Handoff<'a> {
     pub project_name: &'a str,
-    pub timeline_name: &'a str,
-    pub timeline: &'a Path,
-    pub srt: Option<&'a Path>,
+    /// One Resolve timeline per edit version (first = the one to open).
+    pub timelines: Vec<HandoffTimeline>,
     pub media: Vec<String>,
     pub fps: (u32, u32),
     pub size: (u32, u32),
@@ -127,13 +80,34 @@ fn resolve_running() -> bool {
 pub fn send(h: Handoff) -> Result<SendResult> {
     let script = install_script()?;
     let media = h.media.iter().map(|m| lua_str(m)).collect::<Vec<_>>().join(", ");
+    let timelines = h
+        .timelines
+        .iter()
+        .map(|t| {
+            format!(
+                "    {{ name = {}, file = {}, srt = {} }},
+",
+                lua_str(&t.name),
+                lua_str(&t.file.to_string_lossy()),
+                t.srt.as_ref().map(|p| lua_str(&p.to_string_lossy())).unwrap_or_else(|| "nil".into())
+            )
+        })
+        .collect::<String>();
     let lua = format!(
-        "return {{\n  projectName = {},\n  timelineName = {},\n  bin = {},\n  timeline = {},\n  srt = {},\n  media = {{ {} }},\n  fps = \"{}\",\n  width = \"{}\",\n  height = \"{}\",\n}}\n",
+        "return {{
+  projectName = {},
+  bin = {},
+  timelines = {{
+{}  }},
+  media = {{ {} }},
+  fps = \"{}\",
+  width = \"{}\",
+  height = \"{}\",
+}}
+",
         lua_str(h.project_name),
-        lua_str(h.timeline_name),
         lua_str(&format!("CutPilot – {}", h.project_name)),
-        lua_str(&h.timeline.to_string_lossy()),
-        h.srt.map(|p| lua_str(&p.to_string_lossy())).unwrap_or_else(|| "nil".into()),
+        timelines,
         media,
         fps_setting(h.fps.0, h.fps.1),
         h.size.0,
@@ -153,7 +127,7 @@ pub fn send(h: Handoff) -> Result<SendResult> {
         resolve_found: exe.is_some(),
         launched,
         script_path: script.to_string_lossy().to_string(),
-        timeline: h.timeline.to_string_lossy().to_string(),
+        timeline: h.timelines.first().map(|t| t.file.to_string_lossy().to_string()).unwrap_or_default(),
     })
 }
 

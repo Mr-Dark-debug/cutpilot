@@ -50,7 +50,8 @@ fn rt(frames: i64, num: u32, den: u32) -> String {
     }
 }
 
-pub fn fcpxml(project: &Project, edit: &Edit, tl: &Timeline, music: Option<(&str, &MediaInfo)>) -> String {
+/// `stems`: (track name, file) of pre-mixed audio stems that start at 0 and run the whole edit.
+pub fn fcpxml(project: &Project, edit: &Edit, tl: &Timeline, music: Option<(&str, &MediaInfo)>, stems: &[(String, String)]) -> String {
     let (num, den) = (tl.fps_num, tl.fps_den);
     let fps = tl.fps();
     let fr = |t: f64| (t * fps).round() as i64;
@@ -71,6 +72,10 @@ pub fn fcpxml(project: &Project, edit: &Edit, tl: &Timeline, music: Option<(&str
     let mut src_asset: HashMap<String, (String, i64)> = HashMap::new(); // source id → (asset id, tc start frames)
     for (i, s) in project.sources.iter().enumerate() {
         let Some(info) = &s.info else { continue };
+        // The outro song is used as audio (below), not as a video clip (older edits may still use it).
+        if s.role == "outro" && !tl.clips.iter().any(|c| c.source == s.id) {
+            continue;
+        }
         let aid = format!("a{}", i + 1);
         let (sn, sd) = standard_rate(info.fps());
         let fid = if info.has_video { format_for(info.width, info.height, sn, sd, &mut formats) } else { seq_fmt.clone() };
@@ -128,6 +133,63 @@ pub fn fcpxml(project: &Project, edit: &Edit, tl: &Timeline, music: Option<(&str
         ("m1".to_string(), info.duration)
     });
 
+    // Music, the closing song and sound effects: one asset per file; cues longer
+    // than their file are laid down as consecutive pieces.
+    let mut audio_asset: HashMap<String, String> = HashMap::new(); // path → asset id
+    struct Piece<'a> {
+        aid: String,
+        a: &'a crate::edit::TlAudio,
+        start: i64,
+        len: i64,
+        src_in: i64,
+    }
+    for (_, path) in stems {
+        let id = format!("au{}", audio_asset.len() + 1);
+        let _ = writeln!(
+            assets,
+            r#"    <asset id="{id}" name="{}" start="0s" duration="{}" hasVideo="0" hasAudio="1" audioSources="1" audioChannels="2" audioRate="48000">
+      <media-rep kind="original-media" src="{}"/>
+    </asset>"#,
+            // Resolve links media by file name, so the asset is named after the file.
+            xml_escape(&crate::util::file_stem(path)),
+            rt(fr(tl.duration), num, den),
+            xml_escape(&file_url(path)),
+        );
+        audio_asset.insert(path.clone(), id);
+    }
+    let mut pieces: Vec<Piece> = vec![];
+    for a in tl.audio.iter().filter(|_| stems.is_empty()) {
+        if a.path.is_empty() || a.end <= a.start {
+            continue;
+        }
+        let aid = match audio_asset.get(&a.path) {
+            Some(id) => id.clone(),
+            None => {
+                let id = format!("au{}", audio_asset.len() + 1);
+                let _ = writeln!(
+                    assets,
+                    r#"    <asset id="{id}" name="{}" start="0s" duration="{}" hasVideo="0" hasAudio="1" audioSources="1" audioChannels="2" audioRate="48000">
+      <media-rep kind="original-media" src="{}"/>
+    </asset>"#,
+                    xml_escape(&crate::util::file_stem(&a.path)),
+                    rt(fr(a.file_duration.max(a.end - a.start)), num, den),
+                    xml_escape(&file_url(&a.path)),
+                );
+                audio_asset.insert(a.path.clone(), id.clone());
+                id
+            }
+        };
+        let file_len = if a.file_duration > 0.1 { fr(a.file_duration) } else { i64::MAX };
+        let (mut at, end) = (fr(a.start), fr(a.end));
+        let mut src_in = fr(a.src_in);
+        while at < end {
+            let len = (end - at).min(file_len - src_in).max(1);
+            pieces.push(Piece { aid: aid.clone(), a, start: at, len, src_in });
+            at += len;
+            src_in = 0;
+        }
+    }
+
     let _ = writeln!(res, "  <resources>");
     for (id, w, h, n, d) in &formats {
         let _ = writeln!(
@@ -163,9 +225,12 @@ pub fn fcpxml(project: &Project, edit: &Edit, tl: &Timeline, music: Option<(&str
             rt(clip_start, num, den),
             rt(c.frames_len, num, den),
         );
-        // DTD order: adjust-transform, then connected clips/titles, then markers.
+        // DTD order: adjust-transform, adjust-volume, then connected clips/titles, then markers.
         if c.zoom > 1.001 {
             let _ = writeln!(spine, r#"            <adjust-transform scale="{z:.3} {z:.3}"/>"#, z = c.zoom);
+        }
+        if c.gain_db.abs() > 0.01 {
+            let _ = writeln!(spine, r#"            <adjust-volume amount="{:.0}dB"/>"#, c.gain_db.max(-96.0));
         }
         let mut conn = String::new();
         let mut marks = String::new();
@@ -237,6 +302,45 @@ pub fn fcpxml(project: &Project, edit: &Edit, tl: &Timeline, music: Option<(&str
                 }
             }
         }
+        // Music, the closing song and the effects: one pre-mixed stem each (volumes,
+        // fades and ducking baked in), hung off the first clip for the whole edit so
+        // Resolve gives each its own track. Without stems, each cue is a clip.
+        if ci == 0 && !stems.is_empty() {
+            for (k, (name, path)) in stems.iter().enumerate() {
+                let Some(aid) = audio_asset.get(path) else { continue };
+                let _ = writeln!(
+                    conn,
+                    r#"            <asset-clip ref="{aid}" lane="-{}" offset="{}" name="{}" start="0s" duration="{}"/>"#,
+                    k + 1,
+                    rt(local(0), num, den),
+                    xml_escape(name),
+                    rt(fr(tl.duration), num, den),
+                );
+            }
+        }
+        for pc in pieces.iter().filter(|pc| stems.is_empty() && pc.start >= clip_off && pc.start < clip_end_tl) {
+            let db = match pc.a.kind.as_str() {
+                "sfx" => -6.0,
+                "song" => -5.0,
+                _ => -13.0,
+            } + pc.a.gain_db;
+            let _ = writeln!(
+                conn,
+                r#"            <asset-clip ref="{}" lane="-1" offset="{}" name="{}" start="{}" duration="{}">
+              <adjust-volume amount="{:.0}dB"/>
+            </asset-clip>"#,
+                pc.aid,
+                rt(local(pc.start), num, den),
+                xml_escape(&match pc.a.kind.as_str() {
+                    "sfx" => format!("SFX: {}", pc.a.name),
+                    "song" => format!("Song: {}", pc.a.name),
+                    _ => format!("Music: {}", pc.a.name),
+                }),
+                rt(pc.src_in, num, den),
+                rt(pc.len, num, den),
+                db,
+            );
+        }
         for t in tl.titles.iter().filter(|t| inside(t.start)) {
             title_n += 1;
             let start_f = fr(t.start);
@@ -244,6 +348,7 @@ pub fn fcpxml(project: &Project, edit: &Edit, tl: &Timeline, music: Option<(&str
             let (size, pos) = match t.kind.as_str() {
                 "lower_third" => (54, "0 -380"),
                 "callout" => (64, "0 -300"),
+                "meme" => (96, "0 360"),
                 _ => (88, "0 0"),
             };
             let _ = writeln!(
@@ -254,7 +359,7 @@ pub fn fcpxml(project: &Project, edit: &Edit, tl: &Timeline, music: Option<(&str
                 <text-style ref="ts{title_n}">{}</text-style>
               </text>
               <text-style-def id="ts{title_n}">
-                <text-style font="Arial" fontSize="{size}" fontFace="Bold" fontColor="1 1 1 1" bold="1" shadowColor="0 0 0 0.75" shadowOffset="4 315" alignment="center"/>
+                <text-style font="Arial" fontSize="{size}" fontFace="Bold" fontColor="1 1 1 1" bold="1" shadowColor="0 0 0 0.6" shadowOffset="4 315" alignment="center"/>
               </text-style-def>
             </title>"#,
                 rt(local(start_f), num, den),

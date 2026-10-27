@@ -25,7 +25,7 @@ interface Props {
 }
 
 const HEAD = 104;
-const ROWS = { ruler: 28, titles: 30, broll: 46, video: 58, audio: 46 };
+const ROWS = { ruler: 28, titles: 30, broll: 46, video: 58, audio: 46, fx: 34 };
 const MAX_PPS = 400;
 
 type DragKind = "move" | "trim-l" | "trim-r" | "playhead";
@@ -405,6 +405,7 @@ export function TimelineEditor(p: Props) {
               ["V2", "B-roll", ROWS.broll, "text-sky-500"],
               ["V1", "Video", ROWS.video, "text-accent"],
               ["A1", "Audio", ROWS.audio, "text-emerald-500"],
+              ["A2", "Music · FX", ROWS.fx, "text-violet-500"],
             ] as const
           ).map(([code, name, h, tint]) => (
             <div key={code} style={{ height: h }} className="flex items-center gap-2 border-b border-line px-3 text-[11.5px]">
@@ -526,6 +527,34 @@ export function TimelineEditor(p: Props) {
             {/* audio */}
             <div className="relative border-b border-line" style={{ height: ROWS.audio }}>
               <canvas ref={canvas} className="sticky left-0 top-1 block" style={{ width: vw, height: ROWS.audio - 8 }} />
+            </div>
+
+            {/* music, ending song and sound effects (from the saved edit) */}
+            <div className="relative border-b border-line" style={{ height: ROWS.fx }}>
+              {(timeline.audio ?? []).map((a) =>
+                a.kind === "sfx" ? (
+                  <div
+                    key={a.id}
+                    className="absolute top-[15px] flex h-[14px] items-center rounded-full bg-violet-500 px-1.5 text-[9px] font-semibold whitespace-nowrap text-white"
+                    style={{ left: x(a.start) }}
+                    title={`Sound: ${a.name}`}
+                  >
+                    {a.name.replace("_", " ")}
+                  </div>
+                ) : (
+                  <div
+                    key={a.id}
+                    className={clsx(
+                      "absolute top-1 flex h-[12px] items-center overflow-hidden rounded-[4px] px-1.5 text-[9px] font-semibold whitespace-nowrap",
+                      a.kind === "song" ? "bg-amber-500/80 text-black" : "bg-violet-500/25 text-violet-800 ring-1 ring-violet-500/40 dark:text-violet-100",
+                    )}
+                    style={{ left: x(a.start), width: Math.max(4, x(a.end) - x(a.start)) }}
+                    title={`${a.kind === "song" ? "Ending song" : "Music"}: ${a.name}`}
+                  >
+                    ♪ {a.name}
+                  </div>
+                ),
+              )}
             </div>
 
             {/* playhead */}

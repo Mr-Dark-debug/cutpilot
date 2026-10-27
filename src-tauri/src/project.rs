@@ -25,8 +25,11 @@ pub struct Source {
     pub thumb: Option<String>,
     pub analyzed: bool,
     pub language: String,
-    /// "" (main footage) or "outro" (appended at the end of every edit, never cut).
+    /// "" (main footage), "outro" (the closing song) or "endcard".
     pub role: String,
+    /// Fields from newer versions, kept as-is so an older CutPilot can't drop them.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Source {
@@ -177,6 +180,23 @@ pub struct Project {
     pub chat: Vec<ChatMessage>,
     pub batch_id: Option<String>,
     pub photos: Vec<Photo>,
+    /// Background music the AI can place (M1, M2, …).
+    pub music_tracks: Vec<Track>,
+    /// Fields from newer versions, kept as-is so an older CutPilot can't drop them.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// A music track the AI can use under parts of the video.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Track {
+    pub id: String,
+    pub path: String,
+    pub name: String,
+    /// Mood / instruments, used by the AI to pick the right track.
+    pub description: String,
+    pub duration: f64,
 }
 
 impl Project {
@@ -213,7 +233,8 @@ impl Project {
         self.sources.iter().find(|s| s.is_outro())
     }
     pub fn main_sources(&self) -> impl Iterator<Item = &Source> {
-        self.sources.iter().filter(|s| !s.is_outro())
+        // Outro song and end card are added by CutPilot, not footage to edit.
+        self.sources.iter().filter(|s| s.role.is_empty())
     }
     pub fn next_ref_id(&self) -> String {
         let n = self.references.iter().filter_map(|s| s.id.trim_start_matches('R').parse::<u32>().ok()).max().unwrap_or(0);
@@ -471,7 +492,11 @@ pub fn all_units(p: &Project, with_shots: bool) -> Vec<Utterance> {
     let mut out = vec![];
     let (mut n, mut k) = (1, 1);
     for s in p.main_sources() {
-        let speech = read_utterances(p, &s.id);
+        let mut speech = read_utterances(p, &s.id);
+        let words = display_words(p, &s.id);
+        for u in speech.iter_mut().filter(|u| u.kind == "speech" && u.word_end <= words.len() && u.word_start < u.word_end) {
+            u.text = words[u.word_start..u.word_end].iter().map(|w| w.text.trim()).collect::<Vec<_>>().join(" ");
+        }
         let mut units = speech.clone();
         units.extend(shots_for(p, s, &speech, with_shots));
         units.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap());
@@ -491,4 +516,33 @@ pub fn all_units(p: &Project, with_shots: bool) -> Vec<Utterance> {
 
 pub fn read_words(p: &Project, source_id: &str) -> Vec<crate::transcribe::Word> {
     util::read_json(&p.work_dir(source_id).join("words.json")).unwrap_or_default()
+}
+
+/// Words as they should be shown: Hindi in Devanagari is written out in
+/// English letters (Hinglish) once `words_latin.json` exists.
+pub fn display_words(p: &Project, source_id: &str) -> Vec<crate::transcribe::Word> {
+    let mut words = read_words(p, source_id);
+    let latin: Vec<String> = util::read_json(&p.work_dir(source_id).join("words_latin.json")).unwrap_or_default();
+    if latin.len() == words.len() {
+        for (w, l) in words.iter_mut().zip(latin) {
+            if !l.trim().is_empty() {
+                w.text = l;
+            }
+        }
+    }
+    words
+}
+
+pub fn add_tracks_to(p: &mut Project, tracks: Vec<Track>) {
+    for mut t in tracks {
+        if p.music_tracks.iter().any(|x| x.path == t.path) {
+            continue;
+        }
+        let n = p.music_tracks.iter().filter_map(|x| x.id.trim_start_matches('M').parse::<u32>().ok()).max().unwrap_or(0);
+        t.id = format!("M{}", n + 1);
+        if t.name.is_empty() {
+            t.name = util::file_stem(&t.path);
+        }
+        p.music_tracks.push(t);
+    }
 }

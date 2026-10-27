@@ -2,6 +2,7 @@ pub mod agent;
 pub mod broll;
 pub mod edit;
 pub mod export;
+pub mod fx;
 pub mod jobs;
 pub mod media;
 pub mod pipeline;
@@ -96,6 +97,8 @@ pub fn run() {
             commands::add_photos,
             commands::remove_photo,
             commands::set_outro,
+            commands::add_tracks,
+            commands::update_track,
             commands::scan_folder,
             commands::set_playback_caps,
             commands::remove_reference,

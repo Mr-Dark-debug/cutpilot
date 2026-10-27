@@ -15,7 +15,8 @@ use crate::media::{self, AudioAnalysis, MediaInfo, Sheet};
 use crate::project::{self, ChatMessage, EditMeta, EngineChoice, ExportItem, Project};
 use crate::style::{self, RefAnalysis, RefMetrics, StyleSummary};
 use crate::transcribe::{self, Transcript};
-use crate::{agent, broll, export, prompts, render, settings, tools, util};
+use crate::{agent, broll, export, fx, prompts, render, settings, tools, util};
+use std::fmt::Write as _;
 
 // ------------------------------------------------------------------ status helpers
 
@@ -401,7 +402,7 @@ pub fn load_edit(p: &Project, version: Option<u32>) -> Result<Edit> {
 }
 
 pub fn compute_timeline(p: &Project, e: &Edit) -> Timeline {
-    let words: HashMap<String, Vec<transcribe::Word>> = p.sources.iter().map(|s| (s.id.clone(), project::read_words(p, &s.id))).collect();
+    let words: HashMap<String, Vec<transcribe::Word>> = p.sources.iter().map(|s| (s.id.clone(), project::display_words(p, &s.id))).collect();
     let infos: Vec<(String, MediaInfo)> = p.sources.iter().filter_map(|s| s.info.clone().map(|i| (s.id.clone(), i))).collect();
     let refs: Vec<SourceRef> = infos.iter().map(|(id, info)| SourceRef { id, info, words: words.get(id).map(|w| w.as_slice()).unwrap_or(&[]) }).collect();
     edit::timeline(e, &refs)
@@ -434,6 +435,103 @@ fn cut_params(style: &style::Style, p: &Project) -> CutParams {
     CutParams { pause_keep: pause.clamp(0.15, 1.5), ..Default::default() }
 }
 
+struct PlanCall<'a> {
+    p: &'a Project,
+    style: &'a style::Style,
+    utts: &'a [transcribe::Utterance],
+    library: &'a [broll::LibraryItem],
+    sheets: &'a [(String, Vec<Sheet>)],
+    visual: &'a [(String, project::VisualNotes)],
+    engine: &'a EngineChoice,
+    steps: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+/// One round trip to the engine: prompt → validated plan.
+async fn ask_plan(ctx: &Ctx, c: &PlanCall<'_>, current: Option<&Plan>, request: Option<&str>, tag: &str) -> Result<Plan> {
+    let images: Vec<PathBuf> = c.sheets.iter().flat_map(|(_, v)| v.iter().map(|s| PathBuf::from(&s.path))).take(16).collect();
+    let prompt = prompts::plan_prompt(&prompts::PlanInput {
+        project: c.p,
+        style: c.style,
+        utterances: c.utts,
+        library: c.library,
+        sheets: c.sheets,
+        stock_available: broll::stock_provider().is_some(),
+        photos: &c.p.photos,
+        visual: c.visual,
+        current,
+        request,
+    });
+    let logs = c.p.dir().join("logs");
+    std::fs::create_dir_all(&logs)?;
+    let agent_dir = c.p.dir().join("work").join("agent");
+    std::fs::create_dir_all(&agent_dir)?;
+    std::fs::write(agent_dir.join(format!("last-{tag}-prompt.md")), &prompt)?;
+    let ids: HashSet<String> = c.utts.iter().map(|u| u.id.clone()).collect();
+    let _slot = ctx.llm_slot().await?;
+    let ctx2 = ctx.clone();
+    let steps2 = c.steps.clone();
+    let req = agent::Request {
+        prompt,
+        schema: edit::plan_schema(),
+        cwd: agent_dir,
+        images,
+        log_path: Some(logs.join(format!("agent-{tag}-{}.jsonl", chrono::Local::now().format("%Y%m%d-%H%M%S")))),
+        timeout: Duration::from_secs(60 * 60),
+    };
+    let on_event = move |m: &str| {
+        ctx2.log(m);
+        steps2.lock().unwrap().push(m.to_string());
+    };
+    agent::run_validated(c.engine, req, &ctx.cancel, &on_event, move |v| {
+        let plan: Plan = serde_json::from_value(v).context("plan didn't match the schema")?;
+        let listed: Vec<&String> = plan.segments.iter().flat_map(|s| s.ids.iter()).collect();
+        if listed.is_empty() {
+            bail!("the plan keeps no utterances");
+        }
+        let unknown = listed.iter().filter(|id| !ids.contains(id.trim())).count();
+        if unknown * 3 > listed.len() {
+            bail!("{unknown} of {} utterance ids don't exist – use only ids from the transcript", listed.len());
+        }
+        Ok(plan)
+    })
+    .await
+}
+
+/// A readable version of an edit for the review pass: what's kept, scene by
+/// scene, and what was dropped at each cut.
+fn cut_sheet(plan: &Plan, utts: &[transcribe::Utterance]) -> String {
+    let by_id: HashMap<&str, usize> = utts.iter().enumerate().map(|(i, u)| (u.id.as_str(), i)).collect();
+    let mut out = String::new();
+    let line = |u: &transcribe::Utterance| format!("{} [{} {}] {}", u.id, u.source, util::fmt_time(u.start), util::clip_text(&u.text, 140));
+    for seg in &plan.segments {
+        let _ = writeln!(out, "\n### {}{}", seg.label, if seg.montage { " (montage)" } else { "" });
+        let mut prev: Option<usize> = None;
+        for id in &seg.ids {
+            let Some(&i) = by_id.get(id.trim()) else { continue };
+            if let Some(pi) = prev {
+                let (a, b) = (&utts[pi], &utts[i]);
+                if a.source == b.source && i > pi + 1 && !seg.montage {
+                    let dropped: Vec<&transcribe::Utterance> = utts[pi + 1..i].iter().filter(|u| u.kind != "sound").collect();
+                    if !dropped.is_empty() {
+                        let shown: Vec<String> = dropped.iter().take(3).map(|u| format!("{} \"{}\"", u.id, util::clip_text(&u.text, 80))).collect();
+                        let more = if dropped.len() > 3 { format!(" … (+{} more, {:.0} s)", dropped.len() - 3, b.start - a.end) } else { String::new() };
+                        let _ = writeln!(out, "    ✂ dropped: {}{more}", shown.join(" / "));
+                    }
+                } else if a.source != b.source || i < pi {
+                    let _ = writeln!(out, "    → jump to {} {}", b.source, util::fmt_time(b.start));
+                }
+            }
+            let _ = writeln!(out, "  {}", line(&utts[i]));
+            prev = Some(i);
+        }
+    }
+    let _ = writeln!(out, "\n### Meme moments / sounds");
+    for f in &plan.fx {
+        let _ = writeln!(out, "- at {} +{:.1}s: sound {}, zoom {}, caption \"{}\"", f.at, f.offset, f.sound, f.zoom, f.caption);
+    }
+    out
+}
+
 pub async fn plan_edit(ctx: &Ctx, project_id: &str, request: Option<String>, base: f64, span: f64) -> Result<u32> {
     let p = project::get(project_id)?;
     let style = style::get(&p.style_id);
@@ -453,21 +551,8 @@ pub async fn plan_edit(ctx: &Ctx, project_id: &str, request: Option<String>, bas
     } else {
         vec![]
     };
-    let images: Vec<PathBuf> = sheets.iter().flat_map(|(_, v)| v.iter().map(|s| PathBuf::from(&s.path))).take(16).collect();
     let previous = if request.is_some() { load_edit(&p, None).ok() } else { None };
     let current_plan: Option<Plan> = previous.as_ref().map(|e| edit::edit_to_plan(e, &utts));
-    let prompt = prompts::plan_prompt(&prompts::PlanInput {
-        project: &p,
-        style: &style,
-        utterances: &utts,
-        library: &library,
-        sheets: &sheets,
-        stock_available: broll::stock_provider().is_some(),
-        photos: &p.photos,
-        visual: &visual,
-        current: current_plan.as_ref(),
-        request: request.as_deref(),
-    });
     let engine = engine_for(&p);
     let shots = utts.iter().filter(|u| u.kind == "shot").count();
     ctx.stage(
@@ -479,45 +564,26 @@ pub async fn plan_edit(ctx: &Ctx, project_id: &str, request: Option<String>, bas
         ),
         base,
     );
-    let logs = p.dir().join("logs");
-    std::fs::create_dir_all(&logs)?;
-    let agent_dir = p.dir().join("work").join("agent");
-    std::fs::create_dir_all(&agent_dir)?;
-    std::fs::write(agent_dir.join("last-prompt.md"), &prompt)?;
-    let ids: HashSet<String> = utts.iter().map(|u| u.id.clone()).collect();
-    let steps: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
     let started = std::time::Instant::now();
-    let plan: Plan = {
-        let _slot = ctx.llm_slot().await?;
-        let ctx2 = ctx.clone();
-        let steps2 = steps.clone();
-        let req = agent::Request {
-            prompt,
-            schema: edit::plan_schema(),
-            cwd: agent_dir,
-            images,
-            log_path: Some(logs.join(format!("agent-{}.jsonl", chrono::Local::now().format("%Y%m%d-%H%M%S")))),
-            timeout: Duration::from_secs(40 * 60),
-        };
-        let ids = ids.clone();
-        let on_event = move |m: &str| {
-            ctx2.log(m);
-            steps2.lock().unwrap().push(m.to_string());
-        };
-        agent::run_validated(&engine, req, &ctx.cancel, &on_event, move |v| {
-            let plan: Plan = serde_json::from_value(v).context("plan didn't match the schema")?;
-            let listed: Vec<&String> = plan.segments.iter().flat_map(|s| s.ids.iter()).collect();
-            if listed.is_empty() {
-                bail!("the plan keeps no utterances");
-            }
-            let unknown = listed.iter().filter(|id| !ids.contains(id.trim())).count();
-            if unknown * 3 > listed.len() {
-                bail!("{unknown} of {} utterance ids don't exist – use only ids from the transcript", listed.len());
-            }
-            Ok(plan)
-        })
-        .await?
+    let call = PlanCall { p: &p, style: &style, utts: &utts, library: &library, sheets: &sheets, visual: &visual, engine: &engine, steps: Default::default() };
+    let mut plan = ask_plan(ctx, &call, current_plan.as_ref(), request.as_deref(), "plan").await?;
+    // Long first cuts get a second look: the editor watches its own cut and
+    // fixes context gaps (half sentences, missing setups, jumps).
+    let finished_secs: f64 = {
+        let by_id: HashMap<&str, &transcribe::Utterance> = utts.iter().map(|u| (u.id.as_str(), u)).collect();
+        plan.segments.iter().flat_map(|s| s.ids.iter()).filter_map(|id| by_id.get(id.trim())).map(|u| u.end - u.start).sum()
     };
+    if request.is_none() && finished_secs > 180.0 {
+        ctx.stage(&format!("{} is reviewing its cut", engine.label()), base + span * 0.5);
+        let sheet = cut_sheet(&plan, &utts);
+        std::fs::write(p.dir().join("work").join("agent").join("cut-sheet.md"), &sheet)?;
+        match ask_plan(ctx, &call, Some(&plan), Some(&prompts::review_request(&sheet)), "review").await {
+            Ok(reviewed) => plan = reviewed,
+            Err(e) if ctx.cancel.is_cancelled() => return Err(e),
+            Err(e) => ctx.log(&format!("info: The review pass failed ({e}); keeping the first cut")),
+        }
+    }
+    let steps = call.steps.clone();
     ctx.progress(base + span * 0.85, "Building the timeline");
     let durations: HashMap<String, f64> = p.sources.iter().filter_map(|s| s.info.as_ref().map(|i| (s.id.clone(), i.duration))).collect();
     let lib_ids: HashSet<String> = library.iter().map(|l| l.id.clone()).chain(p.photos.iter().map(|ph| ph.id.clone())).collect();
@@ -528,15 +594,20 @@ pub async fn plan_edit(ctx: &Ctx, project_id: &str, request: Option<String>, bas
     if style.punch_in {
         edit::apply_punch_ins(&mut e, &utts, 1.12);
     }
-    append_outro(&p, &mut e).await;
+    trim_teaser_montages(&mut e);
+    attach_music(&p, &mut e);
+    if let Err(err) = apply_ending(ctx, &p, &mut e).await {
+        ctx.log(&format!("info: Couldn't build the ending ({err:#})"));
+    }
     // Keep already-chosen B-roll when revising.
     if let Some(prev) = &previous {
         for b in e.broll.iter_mut() {
-            if let Some(old) = prev.broll.iter().find(|o| o.asset.is_some() && o.query == b.query && o.library == b.library) {
+            if let Some(old) = prev.broll.iter().find(|o| o.asset.is_some() && o.query == b.query && o.library == b.library && o.photos == b.photos) {
                 b.asset = old.asset.clone();
             }
         }
     }
+    let p = project::get(project_id)?;
     let version = p.next_edit_version();
     e.version = version;
     e.created = util::now_iso();
@@ -549,13 +620,15 @@ pub async fn plan_edit(ctx: &Ctx, project_id: &str, request: Option<String>, bas
     util::write_json(&edit_path(&p, version), &e)?;
     let tl = compute_timeline(&p, &e);
     ctx.log(&format!(
-        "Edit v{version}: {} clips, {} → {} ({:.0}% removed), {} B-roll, {} titles, {} chapters",
+        "Edit v{version}: {} clips, {} → {} ({:.0}% removed), {} B-roll, {} titles, {} sound effects, {} music cues, {} chapters",
         tl.clips.len(),
         util::fmt_time(tl.source_duration),
         util::fmt_time(tl.duration),
         (1.0 - tl.duration / tl.source_duration.max(0.01)) * 100.0,
         tl.broll.len(),
         tl.titles.len(),
+        tl.audio.iter().filter(|a| a.kind == "sfx").count(),
+        tl.audio.iter().filter(|a| a.kind != "sfx").count(),
         tl.chapters.len()
     ));
     let summary = if e.summary.is_empty() { format!("Created edit v{version}.") } else { e.summary.clone() };
@@ -579,33 +652,285 @@ pub async fn plan_edit(ctx: &Ctx, project_id: &str, request: Option<String>, bas
     Ok(version)
 }
 
-/// Every edit ends with the project's outro clip (if one is set).
-async fn append_outro(p: &Project, e: &mut Edit) {
-    let Some(o) = p.outro() else { return };
-    let dur = match &o.info {
-        Some(i) => i.duration,
-        None => match media::probe(Path::new(&o.path)).await {
-            Ok(i) => {
-                let (id, i2) = (o.id.clone(), i.clone());
-                let _ = project::update(&p.id, |pp| {
-                    if let Some(s) = pp.sources.iter_mut().find(|s| s.id == id) {
-                        s.info = Some(i2);
-                        s.analyzed = true;
-                    }
-                    Ok(())
-                });
-                i.duration
-            }
-            Err(_) => return,
-        },
-    };
-    if dur <= 0.1 {
-        return;
+/// Montage segments at the very end belong to the closing song (see `apply_ending`).
+fn ending_montages(e: &Edit) -> HashSet<usize> {
+    let mut out = HashSet::new();
+    for i in (0..e.segments.len()).rev() {
+        let has_clips = e.clips.iter().any(|c| c.segment == i);
+        if !has_clips {
+            continue;
+        }
+        if e.segments[i].montage {
+            out.insert(i);
+        } else {
+            break;
+        }
     }
+    out
+}
+
+/// Other montages (a "coming up" teaser, a mid-video recap) become quick ~1.3 s flashes.
+fn trim_teaser_montages(e: &mut Edit) {
+    let ending = ending_montages(e);
+    for c in e.clips.iter_mut() {
+        let seg = &e.segments[c.segment.min(e.segments.len().saturating_sub(1))];
+        if seg.montage && !ending.contains(&c.segment) && c.end - c.start > 1.4 {
+            let mid = (c.start + c.end) / 2.0;
+            c.start = mid - 0.65;
+            c.end = mid + 0.65;
+            c.zoom = 1.0;
+        }
+    }
+}
+
+/// Links music cues to the project's tracks (M1… → file).
+fn attach_music(p: &Project, e: &mut Edit) {
+    let mut tracks = p.music_tracks.clone();
+    if tracks.is_empty() {
+        if let Some(m) = &p.music {
+            tracks.push(project::Track { id: "M1".into(), path: m.clone(), name: util::file_stem(m), ..Default::default() });
+        }
+    }
+    e.music.retain_mut(|m| match tracks.iter().find(|t| t.id.eq_ignore_ascii_case(&m.track)) {
+        Some(t) => {
+            m.path = t.path.clone();
+            m.name = t.name.clone();
+            m.track_duration = t.duration;
+            m.gain_db = 0.0;
+            true
+        }
+        None => false,
+    });
+}
+
+/// The ending: the outro song ends with the video and fades in under the last
+/// lines; the montage segment is cut to its beat; an end card closes it.
+async fn apply_ending(ctx: &Ctx, p: &Project, e: &mut Edit) -> Result<()> {
+    let Some(o) = p.outro() else { return Ok(()) };
+    let info = match &o.info {
+        Some(i) => i.clone(),
+        None => {
+            let i = media::probe(Path::new(&o.path)).await?;
+            let (id, i2) = (o.id.clone(), i.clone());
+            project::update(&p.id, |pp| {
+                if let Some(s) = pp.sources.iter_mut().find(|s| s.id == id) {
+                    s.info = Some(i2);
+                    s.analyzed = true;
+                }
+                Ok(())
+            })?;
+            i
+        }
+    };
+    if !info.has_audio || info.duration < 3.0 {
+        return Ok(());
+    }
+    let song = info.duration;
+    let beats = fx::beats(Path::new(&o.path), &ctx.cancel).await.unwrap_or_default();
+    let beat = if beats.len() > 4 { (beats[beats.len() - 1] - beats[0]) / (beats.len() - 1) as f64 } else { 0.5 };
+    ctx.log(&format!("Ending song: {} ({:.1} s, {:.0} bpm)", o.name, song, 60.0 / beat));
+    e.ending = Some(edit::Ending { song: o.path.clone(), name: o.name.clone(), duration: song, gain_db: 0.0 });
+    // Drop the old "song as a video clip" outro if a previous version had it.
+    e.clips.retain(|c| c.source != o.id);
+
+    // Timing in song time: montage from a downbeat ≥ ~4 s in, end card for the last ~8 s.
+    let first = beats.first().copied().unwrap_or(0.0);
+    let bar = beat * 4.0;
+    let lead = {
+        let mut t = first;
+        while t < 4.0_f64.min(song * 0.25) {
+            t += bar;
+        }
+        t
+    };
+    let card_len = if song > 20.0 { 8.0 } else { (song * 0.3).max(4.0) };
+    let mut card_start = song - card_len;
+    if beats.len() > 4 {
+        // Start the card on a bar line near the target.
+        let k = ((card_start - first) / bar).round();
+        card_start = (first + k * bar).clamp(lead + bar, song - 4.0);
+    }
+    let montage_len = (card_start - lead).max(0.0);
+
+    // Montage clips: each shot becomes a 2-beat (or 1-beat for slow songs) flash, muted.
+    let flash = if beat < 0.45 { beat * 4.0 } else if beat < 0.75 { beat * 2.0 } else { beat };
+    let montage_seg: HashSet<usize> = ending_montages(e);
+    let mut montage: Vec<edit::Clip> = e.clips.iter().filter(|c| montage_seg.contains(&c.segment)).cloned().collect();
+    e.clips.retain(|c| !montage_seg.contains(&c.segment));
+    if montage.is_empty() && montage_len > 2.0 {
+        ctx.log("info: The plan had no montage for the ending; using the end card longer");
+    }
+    let want = (montage_len / flash).round().max(0.0) as usize;
+    if montage.len() > want && want > 0 {
+        // Spread the picks evenly over the day.
+        let step = montage.len() as f64 / want as f64;
+        montage = (0..want).map(|i| montage[(i as f64 * step) as usize].clone()).collect();
+    }
+    let per = if montage.is_empty() { 0.0 } else { montage_len / montage.len() as f64 };
+    let seg = montage.first().map(|c| c.segment).unwrap_or(e.segments.len());
+    for c in montage.iter_mut() {
+        let len = per.min(c.end - c.start);
+        let mid = (c.start + c.end) / 2.0;
+        c.start = (mid - len / 2.0).max(0.0);
+        c.end = c.start + len;
+        c.gain_db = -60.0;
+        c.zoom = 1.0;
+        c.segment = seg;
+    }
+    let used: f64 = montage.iter().map(|c| c.end - c.start).sum();
+    let card_len = song - lead - used;
+    e.clips.extend(montage);
+
+    // End card.
+    let src = p.main_sources().find_map(|s| s.info.as_ref().filter(|i| i.has_video));
+    let (w, h, fps) = src.map(|i| (i.width, i.height, crate::media::standard_rate(i.fps()))).unwrap_or((1920, 1080, (30, 1)));
+    let card = p.dir().join("work").join("endcard").join(format!("endcard-{:.2}s.mp4", card_len));
+    if !card.exists() {
+        std::fs::create_dir_all(card.parent().unwrap())?;
+        fx::end_card(&card, "see you\nall again\nbyeee :-)", w, h, fps, card_len, &ctx.cancel).await?;
+    }
+    let card_info = media::probe(&card).await?;
+    let card_path = card.to_string_lossy().to_string();
+    project::update(&p.id, |pp| {
+        pp.sources.retain(|s| s.role != "endcard");
+        pp.sources.push(project::Source {
+            id: "END".into(),
+            path: card_path.clone(),
+            name: "End card".into(),
+            info: Some(card_info.clone()),
+            analyzed: true,
+            role: "endcard".into(),
+            ..Default::default()
+        });
+        Ok(())
+    })?;
+    e.clips.retain(|c| c.source != "END");
     let seg = e.segments.len();
-    e.segments.push(edit::Segment { label: "Outro".into(), reason: format!("Ends with {}", o.name) });
-    let id = format!("c{}", e.clips.len() + 1);
-    e.clips.push(edit::Clip { id, source: o.id.clone(), start: 0.0, end: dur, segment: seg, enabled: true, text: format!("♪ {}", o.name), zoom: 1.0 });
+    e.segments.push(edit::Segment { label: "End card".into(), reason: "Space for YouTube's end screen".into(), montage: false });
+    e.clips.push(edit::Clip {
+        id: String::new(),
+        source: "END".into(),
+        start: 0.0,
+        end: card_info.duration.min(card_len),
+        segment: seg,
+        enabled: true,
+        text: "End card".into(),
+        zoom: 1.0,
+        gain_db: 0.0,
+    });
+    for (n, c) in e.clips.iter_mut().enumerate() {
+        c.id = format!("c{}", n + 1);
+    }
+    Ok(())
+}
+
+/// Hindi speech written out in English letters (Hinglish) for captions and the AI.
+pub async fn romanize(ctx: &Ctx, project_id: &str, base: f64, span: f64) -> Result<()> {
+    let p = project::get(project_id)?;
+    let mut todo: Vec<(String, Vec<transcribe::Word>, Vec<transcribe::Utterance>)> = vec![];
+    for s in p.main_sources() {
+        let work = p.work_dir(&s.id);
+        if work.join("words_latin.json").exists() {
+            continue;
+        }
+        let words = project::read_words(&p, &s.id);
+        if !words.iter().any(|w| transcribe::has_devanagari(&w.text)) {
+            continue;
+        }
+        todo.push((s.id.clone(), words, project::read_utterances(&p, &s.id)));
+    }
+    if todo.is_empty() {
+        return Ok(());
+    }
+    ctx.stage(&format!("Writing Hindi in English letters ({} clips)", todo.len()), base);
+    // Batches of utterances (id "A3:U12" → word range) across clips.
+    struct Item {
+        key: String,
+        src: usize,
+        range: (usize, usize),
+    }
+    let mut items: Vec<Item> = vec![];
+    for (si, (sid, words, utts)) in todo.iter().enumerate() {
+        for u in utts.iter().filter(|u| u.kind == "speech" && u.word_end <= words.len() && u.word_start < u.word_end) {
+            if words[u.word_start..u.word_end].iter().any(|w| transcribe::has_devanagari(&w.text)) {
+                items.push(Item { key: format!("{sid}:{}", u.id), src: si, range: (u.word_start, u.word_end) });
+            }
+        }
+    }
+    let mut latin: Vec<Vec<String>> = todo
+        .iter()
+        .map(|(_, words, _)| words.iter().map(|w| if transcribe::has_devanagari(&w.text) { transcribe::devanagari_to_latin(w.text.trim()) } else { w.text.trim().to_string() }).collect())
+        .collect();
+    let mut batches: Vec<Vec<&Item>> = vec![];
+    let mut count = 0;
+    for it in &items {
+        if batches.is_empty() || count > 900 {
+            batches.push(vec![]);
+            count = 0;
+        }
+        count += it.range.1 - it.range.0;
+        batches.last_mut().unwrap().push(it);
+    }
+    // A fast model is plenty for transliteration.
+    let mut engine = engine_for(&p);
+    if engine.provider == "claude" {
+        engine.model = "sonnet".into();
+        engine.effort = "low".into();
+    } else {
+        engine.effort = "low".into();
+    }
+    let total = batches.len();
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let futs = batches.iter().map(|batch| {
+        let ctx = ctx.clone();
+        let engine = engine.clone();
+        let done = done.clone();
+        let input: Vec<(String, Vec<String>)> = batch
+            .iter()
+            .map(|it| (it.key.clone(), todo[it.src].1[it.range.0..it.range.1].iter().map(|w| w.text.trim().to_string()).collect()))
+            .collect();
+        let cwd = p.dir().join("work");
+        async move {
+            let _slot = ctx.llm_slot().await?;
+            let ctx2 = ctx.clone();
+            let req = agent::Request {
+                prompt: prompts::romanize_prompt(&input),
+                schema: prompts::romanize_schema(),
+                cwd,
+                images: vec![],
+                log_path: None,
+                timeout: Duration::from_secs(20 * 60),
+            };
+            let res = agent::run_validated(&engine, req, &ctx.cancel, &move |m| ctx2.log(m), Ok).await;
+            let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            ctx.progress(base + span * n as f64 / total.max(1) as f64, &format!("Hinglish: {n} of {total} batches"));
+            Ok::<_, anyhow::Error>(res)
+        }
+    });
+    let results = futures_util::future::join_all(futs).await;
+    let mut fixed = 0;
+    for r in results {
+        match r? {
+            Ok(v) => {
+                for it in v["items"].as_array().cloned().unwrap_or_default() {
+                    let key = it["id"].as_str().unwrap_or("").trim().to_string();
+                    let Some(item) = items.iter().find(|i| i.key == key) else { continue };
+                    let words: Vec<String> = it["words"].as_array().map(|a| a.iter().filter_map(|w| w.as_str().map(|x| x.trim().to_string())).collect()).unwrap_or_default();
+                    if words.len() == item.range.1 - item.range.0 && words.iter().all(|w| !w.is_empty() && !transcribe::has_devanagari(w)) {
+                        latin[item.src][item.range.0..item.range.1].clone_from_slice(&words);
+                        fixed += 1;
+                    }
+                }
+            }
+            Err(e) if ctx.cancel.is_cancelled() => return Err(e),
+            Err(e) => ctx.log(&format!("info: Hinglish batch failed ({e}); using the built-in transliteration there")),
+        }
+    }
+    for (si, (sid, _, _)) in todo.iter().enumerate() {
+        util::write_json(&p.work_dir(sid).join("words_latin.json"), &latin[si])?;
+    }
+    ctx.log(&format!("Hinglish: {fixed} of {} utterances written by the AI, the rest by rule", items.len()));
+    Ok(())
 }
 
 /// "Watching your footage": the engine looks at every clip's contact sheets (and
@@ -843,6 +1168,32 @@ pub async fn fill_broll(ctx: &Ctx, project_id: &str, base: f64, span: f64) -> Re
         return Ok((0, 0));
     }
     ctx.stage("Finding B-roll", base);
+    // Photo collages are rendered once into a single image.
+    let (w, h) = p.main_sources().find_map(|s| s.info.as_ref().filter(|i| i.has_video).map(|i| (i.width, i.height))).unwrap_or((1920, 1080));
+    for b in e.broll.iter_mut().filter(|b| b.enabled && b.asset.is_none() && b.photos.len() > 1) {
+        let paths: Vec<String> = b.photos.iter().filter_map(|id| p.photos.iter().find(|ph| &ph.id == id).map(|ph| ph.path.clone())).collect();
+        if paths.len() < 2 {
+            continue;
+        }
+        let out = p.broll_dir().join(format!("collage-{}.jpg", b.photos.join("-")));
+        if !out.exists() {
+            if let Err(err) = fx::collage(&paths, &out, w, h, &ctx.cancel).await {
+                ctx.log(&format!("info: Collage {} failed ({err:#})", b.photos.join("+")));
+                continue;
+            }
+        }
+        b.asset = Some(edit::Asset {
+            kind: "collage".into(),
+            id: b.photos.join("+"),
+            path: out.to_string_lossy().to_string(),
+            thumb: out.to_string_lossy().to_string(),
+            duration: 5.0,
+            width: w,
+            height: h,
+            is_image: true,
+            ..Default::default()
+        });
+    }
     let ctx2 = ctx.clone();
     let (filled, empty) = broll::fill(&mut e, &p.broll_dir(), p.aspect == "9:16", &p.photos, &ctx.cancel, &move |f, m| {
         ctx2.progress(base + f * span, m);
@@ -864,22 +1215,76 @@ pub struct ExportResult {
     pub items: Vec<ExportItem>,
 }
 
-pub async fn export_all(project_id: &str) -> Result<Vec<ExportItem>> {
+/// Re-reads camera timecodes saved before drop-frame timecode was handled.
+async fn refresh_timecodes(project_id: &str) -> Result<()> {
     let p = project::get(project_id)?;
-    let e = load_edit(&p, None)?;
-    let tl = compute_timeline(&p, &e);
+    let stale: Vec<(String, String)> = p
+        .sources
+        .iter()
+        .filter(|s| s.info.as_ref().map(|i| i.timecode > 0.0 && i.timecode_text.is_empty()).unwrap_or(false))
+        .map(|s| (s.id.clone(), s.path.clone()))
+        .collect();
+    if stale.is_empty() {
+        return Ok(());
+    }
+    let mut fresh = vec![];
+    for (id, path) in stale {
+        if let Ok(i) = media::probe(Path::new(&path)).await {
+            fresh.push((id, i));
+        }
+    }
+    project::update(project_id, |p| {
+        for (id, i) in &fresh {
+            if let Some(s) = p.sources.iter_mut().find(|s| &s.id == id) {
+                if let Some(info) = s.info.as_mut() {
+                    info.timecode = i.timecode;
+                    info.timecode_text = i.timecode_text.clone();
+                }
+            }
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// Writes FCPXML/SRT/YouTube notes for one version. Returns (fcpxml, srt, md).
+pub async fn export_version(p: &Project, version: u32) -> Result<(PathBuf, PathBuf, PathBuf)> {
+    let e = load_edit(p, Some(version))?;
+    let tl = compute_timeline(p, &e);
     let dir = p.exports_dir();
     let base = format!("{}-v{}", util::slugify(&p.name), e.version);
     let music = match &p.music {
-        Some(m) if Path::new(m).exists() => media::probe(Path::new(m)).await.ok().map(|i| (m.clone(), i)),
+        Some(m) if Path::new(m).exists() && e.music.is_empty() => media::probe(Path::new(m)).await.ok().map(|i| (m.clone(), i)),
         _ => None,
     };
+    // Music / song / effects stems for Resolve (one track each, already mixed).
+    let stems = if tl.audio.is_empty() {
+        vec![]
+    } else {
+        std::fs::create_dir_all(&dir)?;
+        render::audio_stems(p, &tl, &dir.join(&base), &tokio_util::sync::CancellationToken::new()).await.unwrap_or_else(|e| {
+            eprintln!("audio stems failed: {e:#}");
+            vec![]
+        })
+    };
     let fcp = dir.join(format!("{base}.fcpxml"));
-    export::write(&fcp, &export::fcpxml(&p, &e, &tl, music.as_ref().map(|(m, i)| (m.as_str(), i))))?;
+    export::write(&fcp, &export::fcpxml(p, &e, &tl, music.as_ref().map(|(m, i)| (m.as_str(), i)), &stems))?;
     let srt = dir.join(format!("{base}.srt"));
     export::write(&srt, &export::srt(&tl))?;
     let md = dir.join(format!("{base}-youtube.md"));
-    export::write(&md, &export::youtube_markdown(&p, &e, &tl))?;
+    export::write(&md, &export::youtube_markdown(p, &e, &tl))?;
+    Ok((fcp, srt, md))
+}
+
+pub async fn export_all(project_id: &str) -> Result<Vec<ExportItem>> {
+    refresh_timecodes(project_id).await?;
+    fx::ensure_sounds().await?;
+    let p = project::get(project_id)?;
+    let current = p.current_edit.ok_or_else(|| anyhow!("this project has no edit yet"))?;
+    for m in p.edits.iter().filter(|m| m.version != current) {
+        let _ = export_version(&p, m.version).await;
+    }
+    let (fcp, srt, md) = export_version(&p, current).await?;
     let now = util::now_iso();
     let items = vec![
         ExportItem { kind: "fcpxml".into(), path: fcp.to_string_lossy().into(), created: now.clone() },
@@ -906,6 +1311,7 @@ pub async fn render_project(ctx: &Ctx, project_id: &str, opts: render::RenderOpt
     );
     let out = p.exports_dir().join(format!("{}-v{}{suffix}.mp4", util::slugify(&p.name), e.version));
     let _slot = ctx.media_slot().await?;
+    fx::ensure_sounds().await?;
     ctx.stage("Rendering", 0.0);
     let ctx2 = ctx.clone();
     render::render(&p, &tl, &opts, &out, &ctx.cancel, &move |f, m| ctx2.progress(f, m)).await?;
@@ -959,6 +1365,7 @@ pub async fn run_pipeline(ctx: Ctx, project_id: String, opts: PipelineOpts) -> R
         watch_footage(&ctx, &project_id, 0.55, 0.15).await?;
     }
     ctx.check()?;
+    romanize(&ctx, &project_id, 0.7, 0.02).await?;
     let p = project::get(&project_id)?;
     if p.references.iter().any(|r| r.analysis.is_none()) {
         analyze_project_references(&ctx, &project_id).await?;

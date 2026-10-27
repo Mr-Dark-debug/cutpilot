@@ -160,6 +160,51 @@ export function FootageTab({ project }: { project: Project }) {
         <Card className="p-5">
           <div className="mb-1 flex items-center justify-between">
             <div className="text-[14px] font-semibold">
+              Music tracks <span className="font-normal text-muted">({(project.musicTracks ?? []).length})</span>
+            </div>
+            <Button
+              size="sm"
+              icon={<Music2 className="size-3.5" />}
+              onClick={async () => {
+                const res = await open({ multiple: true, filters: [{ name: "Audio", extensions: AUDIO_EXT }] });
+                if (res) guard(() => api.addTracks(project.id, Array.isArray(res) ? res : [res]), "Added. Describe the mood so the AI knows where to use it.");
+              }}
+            >
+              Add music
+            </Button>
+          </div>
+          <p className="mb-3 text-[12.5px] text-muted">The AI places these under scenes that fit (travel, montages, funny bits) and ducks them under talking. Describe each track's mood.</p>
+          {(project.musicTracks ?? []).length === 0 ? (
+            <div className="rounded-xl border border-dashed border-line p-4 text-center text-[12.5px] text-muted">No music tracks.</div>
+          ) : (
+            <div className="space-y-2">
+              {(project.musicTracks ?? []).map((t) => (
+                <div key={t.id} className="rounded-xl border border-line p-2.5">
+                  <div className="flex items-center gap-2">
+                    <Badge>{t.id}</Badge>
+                    <span className="min-w-0 flex-1 truncate text-[13px] font-semibold">{t.name}</span>
+                    <span className="text-[12px] text-muted">{fmtTime(t.duration)}</span>
+                    <IconButton label="Remove track" onClick={() => guard(() => api.updateTrack(project.id, t.id, { remove: true }))}>
+                      <X className="size-3.5" />
+                    </IconButton>
+                  </div>
+                  <Input
+                    className="mt-2"
+                    defaultValue={t.description}
+                    placeholder="Mood, instruments, where it fits (e.g. upbeat, for walking scenes)"
+                    onBlur={(ev) => {
+                      if (ev.target.value !== t.description) guard(() => api.updateTrack(project.id, t.id, { description: ev.target.value }));
+                    }}
+                  />
+                </div>
+              ))}
+            </div>
+          )}
+        </Card>
+
+        <Card className="p-5">
+          <div className="mb-1 flex items-center justify-between">
+            <div className="text-[14px] font-semibold">
               Photos <span className="font-normal text-muted">({photos.length})</span>
             </div>
             <Button

@@ -203,6 +203,45 @@ fn main() -> Result<()> {
                 });
                 wait(&jobs, &job).await?;
             }
+            "resolve" => {
+                // resolve <id>: export every version and write the Resolve hand-off.
+                let id = args.get(1).cloned().unwrap_or_default();
+                let r = cutpilot_lib::commands::send_to_resolve(id).await.map_err(anyhow::Error::msg)?;
+                println!("script: {}
+first timeline: {}
+resolve found: {}, launched: {}", r.script_path, r.timeline, r.resolve_found, r.launched);
+            }
+            "add-music" => {
+                // add-music <id> <file> <description>
+                let id = args.get(1).cloned().unwrap_or_default();
+                let path = args.get(2).cloned().unwrap_or_default();
+                let description = args.get(3).cloned().unwrap_or_default();
+                let info = cutpilot_lib::media::probe(std::path::Path::new(&path)).await?;
+                let p = project::update(&id, |p| {
+                    project::add_tracks_to(p, vec![project::Track { path: path.clone(), description: description.clone(), duration: info.duration, ..Default::default() }]);
+                    Ok(())
+                })?;
+                for t in &p.music_tracks {
+                    println!("{}  {}  {:.0}s  {}", t.id, t.name, t.duration, t.description);
+                }
+            }
+            "fx-test" => {
+                // fx-test <out dir> <song> <photo> <photo> [photo…]
+                let out = std::path::PathBuf::from(args.get(1).cloned().unwrap_or_default());
+                std::fs::create_dir_all(&out)?;
+                let cancel = tokio_util::sync::CancellationToken::new();
+                cutpilot_lib::fx::ensure_sounds().await?;
+                println!("sounds in {}", cutpilot_lib::fx::sounds_dir().display());
+                let song = std::path::PathBuf::from(args.get(2).cloned().unwrap_or_default());
+                let beats = cutpilot_lib::fx::beats(&song, &cancel).await?;
+                if beats.len() > 1 {
+                    println!("{} beats, {:.1} bpm, first at {:.2}s", beats.len(), 60.0 * (beats.len() - 1) as f64 / (beats[beats.len() - 1] - beats[0]), beats[0]);
+                }
+                let photos: Vec<String> = args.iter().skip(3).cloned().collect();
+                cutpilot_lib::fx::collage(&photos, &out.join("collage.jpg"), 1920, 1080, &cancel).await?;
+                cutpilot_lib::fx::end_card(&out.join("endcard.mp4"), "see you\nall again\nbyeee :-)", 1920, 1080, (30, 1), 6.0, &cancel).await?;
+                println!("collage + end card in {}", out.display());
+            }
             "attach" => {
                 // attach <id> [--folder DIR] [--outro FILE]: adds a folder's videos/photos and sets the outro.
                 let id = args.get(1).cloned().unwrap_or_default();

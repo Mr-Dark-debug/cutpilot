@@ -20,6 +20,8 @@ pub struct PlanSegment {
     pub ids: Vec<String>,
     pub label: String,
     pub reason: String,
+    /// Fast montage: every shot is trimmed to a beat-length flash, muted under music.
+    pub montage: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -30,7 +32,30 @@ pub struct PlanBroll {
     pub duration: f64,
     pub query: String,
     pub library: Option<String>,
+    /// 2–4 photo ids shown together as a collage.
+    pub photos: Vec<String>,
     pub reason: String,
+}
+
+/// A meme moment: a sound effect, an optional punch-in and an optional caption.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct PlanFx {
+    pub at: String,
+    pub offset: f64,
+    pub duration: f64,
+    pub sound: String,
+    pub zoom: String,
+    pub caption: String,
+}
+
+/// Background music from `from` (start of that utterance/shot) to `to` (its end).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct PlanMusic {
+    pub from: String,
+    pub to: String,
+    pub track: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -68,36 +93,45 @@ pub struct Plan {
     pub broll: Vec<PlanBroll>,
     pub titles: Vec<PlanTitle>,
     pub chapters: Vec<PlanChapter>,
+    pub fx: Vec<PlanFx>,
+    pub music: Vec<PlanMusic>,
     pub youtube: Youtube,
     pub notes: String,
 }
+
+/// Sound effects the AI can use (see `fx::SOUNDS`).
+pub const SOUNDS: &[&str] = &[
+    "none", "whoosh", "swoosh", "boom", "bonk", "pop", "ding", "riser", "shutter", "glitch", "slide_whistle", "sad_trombone", "crickets", "record_scratch", "tada",
+];
 
 /// JSON schema for `Plan` (strict mode compatible: all keys required, no extras).
 pub fn plan_schema() -> serde_json::Value {
     serde_json::json!({
       "type": "object",
       "additionalProperties": false,
-      "required": ["title", "summary", "segments", "broll", "titles", "chapters", "youtube", "notes"],
+      "required": ["title", "summary", "segments", "broll", "titles", "chapters", "fx", "music", "youtube", "notes"],
       "properties": {
         "title": {"type": "string"},
         "summary": {"type": "string"},
         "segments": {"type": "array", "items": {
           "type": "object", "additionalProperties": false,
-          "required": ["ids", "label", "reason"],
+          "required": ["ids", "label", "reason", "montage"],
           "properties": {
             "ids": {"type": "array", "items": {"type": "string"}},
             "label": {"type": "string"},
-            "reason": {"type": "string"}
+            "reason": {"type": "string"},
+            "montage": {"type": "boolean"}
           }}},
         "broll": {"type": "array", "items": {
           "type": "object", "additionalProperties": false,
-          "required": ["at", "offset", "duration", "query", "library", "reason"],
+          "required": ["at", "offset", "duration", "query", "library", "photos", "reason"],
           "properties": {
             "at": {"type": "string"},
             "offset": {"type": "number"},
             "duration": {"type": "number"},
             "query": {"type": "string"},
             "library": {"type": ["string", "null"]},
+            "photos": {"type": "array", "items": {"type": "string"}},
             "reason": {"type": "string"}
           }}},
         "titles": {"type": "array", "items": {
@@ -108,12 +142,27 @@ pub fn plan_schema() -> serde_json::Value {
             "offset": {"type": "number"},
             "duration": {"type": "number"},
             "text": {"type": "string"},
-            "kind": {"type": "string", "enum": ["title", "lower_third", "callout"]}
+            "kind": {"type": "string", "enum": ["title", "lower_third", "callout", "meme"]}
           }}},
         "chapters": {"type": "array", "items": {
           "type": "object", "additionalProperties": false,
           "required": ["at", "title"],
           "properties": {"at": {"type": "string"}, "title": {"type": "string"}}}},
+        "fx": {"type": "array", "items": {
+          "type": "object", "additionalProperties": false,
+          "required": ["at", "offset", "duration", "sound", "zoom", "caption"],
+          "properties": {
+            "at": {"type": "string"},
+            "offset": {"type": "number"},
+            "duration": {"type": "number"},
+            "sound": {"type": "string", "enum": SOUNDS},
+            "zoom": {"type": "string", "enum": ["none", "punch"]},
+            "caption": {"type": "string"}
+          }}},
+        "music": {"type": "array", "items": {
+          "type": "object", "additionalProperties": false,
+          "required": ["from", "to", "track"],
+          "properties": {"from": {"type": "string"}, "to": {"type": "string"}, "track": {"type": "string"}}}},
         "youtube": {
           "type": "object", "additionalProperties": false,
           "required": ["titles", "description", "tags", "thumbnail_text"],
@@ -135,6 +184,7 @@ pub fn plan_schema() -> serde_json::Value {
 pub struct Segment {
     pub label: String,
     pub reason: String,
+    pub montage: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -149,6 +199,8 @@ pub struct Clip {
     pub text: String,
     /// Punch-in zoom (1.0 = none; 0 in older edits also means none).
     pub zoom: f64,
+    /// Volume change of the clip's own sound in dB (montage shots are muted).
+    pub gain_db: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -177,8 +229,62 @@ pub struct Broll {
     pub query: String,
     pub reason: String,
     pub library: Option<String>,
+    /// Photo ids shown as a collage (the asset is the rendered collage image).
+    pub photos: Vec<String>,
     pub asset: Option<Asset>,
     pub enabled: bool,
+}
+
+/// A sound effect at a source moment.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SfxItem {
+    pub id: String,
+    pub source: String,
+    pub anchor: f64,
+    pub sound: String,
+    pub gain_db: f64,
+    pub enabled: bool,
+}
+
+/// A punch-in (zoom) over a stretch of source time.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct EffectItem {
+    pub id: String,
+    pub source: String,
+    pub anchor: f64,
+    pub duration: f64,
+    pub zoom: f64,
+    pub enabled: bool,
+}
+
+/// Background music between two source moments.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MusicCue {
+    pub id: String,
+    /// Track id (M1…) and its file.
+    pub track: String,
+    pub path: String,
+    pub name: String,
+    pub track_duration: f64,
+    pub source_from: String,
+    pub anchor_from: f64,
+    pub source_to: String,
+    pub anchor_to: f64,
+    pub gain_db: f64,
+    pub enabled: bool,
+}
+
+/// The closing song: it ends exactly with the video and fades in under the last lines.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Ending {
+    pub song: String,
+    pub name: String,
+    pub duration: f64,
+    pub gain_db: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -217,8 +323,15 @@ pub struct Edit {
     pub broll: Vec<Broll>,
     pub titles: Vec<TitleItem>,
     pub chapters: Vec<Chapter>,
+    pub sfx: Vec<SfxItem>,
+    pub effects: Vec<EffectItem>,
+    pub music: Vec<MusicCue>,
+    pub ending: Option<Ending>,
     pub youtube: Youtube,
     pub warnings: Vec<String>,
+    /// Fields from newer versions, kept as-is.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -257,7 +370,7 @@ pub fn resolve_plan(plan: &Plan, utts: &[Utterance], durations: &HashMap<String,
             continue;
         }
         let seg_idx = segments.len();
-        segments.push(Segment { label: seg.label.clone(), reason: seg.reason.clone() });
+        segments.push(Segment { label: seg.label.clone(), reason: seg.reason.clone(), montage: seg.montage });
 
         let mut run: Vec<usize> = vec![];
         let flush = |run: &mut Vec<usize>, clips: &mut Vec<Clip>| {
@@ -293,10 +406,15 @@ pub fn resolve_plan(plan: &Plan, utts: &[Utterance], durations: &HashMap<String,
                 enabled: true,
                 text,
                 zoom: 1.0,
+                gain_db: 0.0,
             });
             run.clear();
         };
         for &i in &idxs {
+            // Montage shots are separate flashes, never merged.
+            if seg.montage && !run.is_empty() {
+                flush(&mut run, &mut clips);
+            }
             if let Some(&prev) = run.last() {
                 let a = &utts[prev];
                 let b = &utts[i];
@@ -340,6 +458,14 @@ pub fn resolve_plan(plan: &Plan, utts: &[Utterance], durations: &HashMap<String,
             }
             None => None,
         };
+        let mut photos: Vec<String> = b.photos.iter().map(|x| x.trim().to_string()).filter(|x| library_ids.contains(x)).collect();
+        photos.dedup();
+        photos.truncate(4);
+        // A one-photo "collage" is just that photo.
+        let (library, photos) = match (library, photos.len()) {
+            (None, 1) => (Some(photos[0].clone()), vec![]),
+            (l, _) => (l, photos),
+        };
         broll.push(Broll {
             id: format!("b{}", n + 1),
             source,
@@ -348,6 +474,7 @@ pub fn resolve_plan(plan: &Plan, utts: &[Utterance], durations: &HashMap<String,
             query: b.query.trim().to_string(),
             reason: b.reason.clone(),
             library,
+            photos,
             asset: None,
             enabled: true,
         });
@@ -374,6 +501,48 @@ pub fn resolve_plan(plan: &Plan, utts: &[Utterance], durations: &HashMap<String,
             chapters.push(Chapter { source, anchor: a, title: c.title.trim().to_string() });
         }
     }
+    let (mut sfx, mut effects) = (vec![], vec![]);
+    for (n, f) in plan.fx.iter().enumerate() {
+        let Some((source, a)) = anchor(&f.at, f.offset, &mut warnings, "Effect") else { continue };
+        let sound = f.sound.trim().to_lowercase();
+        if !sound.is_empty() && sound != "none" && SOUNDS.contains(&sound.as_str()) {
+            sfx.push(SfxItem { id: format!("s{}", n + 1), source: source.clone(), anchor: a, sound, gain_db: 0.0, enabled: true });
+        }
+        let dur = f.duration.clamp(0.6, 4.0);
+        if f.zoom == "punch" {
+            effects.push(EffectItem { id: format!("z{}", n + 1), source: source.clone(), anchor: a, duration: dur, zoom: 1.3, enabled: true });
+        }
+        if !f.caption.trim().is_empty() {
+            titles.push(TitleItem {
+                id: format!("m{}", n + 1),
+                source,
+                anchor: a,
+                duration: dur.max(1.2),
+                text: f.caption.trim().to_string(),
+                kind: "meme".into(),
+                enabled: true,
+            });
+        }
+    }
+    let mut music = vec![];
+    for (n, m) in plan.music.iter().enumerate() {
+        let (Some(&i), Some(&j)) = (by_id.get(m.from.trim()), by_id.get(m.to.trim())) else {
+            warnings.push(format!("music {} {}–{} has unknown ids", m.track, m.from, m.to));
+            continue;
+        };
+        let (a, b) = (&utts[i], &utts[j]);
+        music.push(MusicCue {
+            id: format!("mu{}", n + 1),
+            track: m.track.trim().to_string(),
+            source_from: a.source.clone(),
+            anchor_from: a.start,
+            source_to: b.source.clone(),
+            anchor_to: b.end,
+            gain_db: 0.0,
+            enabled: true,
+            ..Default::default()
+        });
+    }
 
     Edit {
         title: plan.title.clone(),
@@ -384,6 +553,9 @@ pub fn resolve_plan(plan: &Plan, utts: &[Utterance], durations: &HashMap<String,
         broll,
         titles,
         chapters,
+        sfx,
+        effects,
+        music,
         youtube: plan.youtube.clone(),
         warnings,
         ..Default::default()
@@ -412,7 +584,7 @@ pub fn edit_to_plan(edit: &Edit, utts: &[Utterance]) -> Plan {
             segments.last_mut().unwrap().ids.extend(ids);
         } else {
             let s = edit.segments.get(c.segment).cloned().unwrap_or_default();
-            segments.push(PlanSegment { ids, label: s.label, reason: s.reason });
+            segments.push(PlanSegment { ids, label: s.label, reason: s.reason, montage: s.montage });
             last_seg = Some(c.segment);
         }
     }
@@ -436,6 +608,7 @@ pub fn edit_to_plan(edit: &Edit, utts: &[Utterance]) -> Plan {
                 duration: b.duration,
                 query: b.query.clone(),
                 library: b.library.clone(),
+                photos: b.photos.clone(),
                 reason: b.reason.clone(),
             })
         })
@@ -443,7 +616,7 @@ pub fn edit_to_plan(edit: &Edit, utts: &[Utterance]) -> Plan {
     let titles = edit
         .titles
         .iter()
-        .filter(|t| t.enabled)
+        .filter(|t| t.enabled && t.kind != "meme")
         .filter_map(|t| {
             let (at, offset) = locate(&t.source, t.anchor)?;
             Some(PlanTitle { at, offset: (offset * 100.0).round() / 100.0, duration: t.duration, text: t.text.clone(), kind: t.kind.clone() })
@@ -454,6 +627,44 @@ pub fn edit_to_plan(edit: &Edit, utts: &[Utterance]) -> Plan {
         .iter()
         .filter_map(|c| Some(PlanChapter { at: locate(&c.source, c.anchor)?.0, title: c.title.clone() }))
         .collect();
+    // Meme moments: sound, zoom and caption that share a moment become one fx item.
+    let mut fx: Vec<PlanFx> = vec![];
+    let mut push_fx = |source: &str, t: f64, f: &dyn Fn(&mut PlanFx)| {
+        let Some((at, offset)) = locate(source, t) else { return };
+        let offset = (offset * 100.0).round() / 100.0;
+        let item = match fx.iter_mut().find(|x| x.at == at && (x.offset - offset).abs() < 0.3) {
+            Some(x) => x,
+            None => {
+                fx.push(PlanFx { at, offset, duration: 1.5, sound: "none".into(), zoom: "none".into(), caption: String::new() });
+                fx.last_mut().unwrap()
+            }
+        };
+        f(item);
+    };
+    for s in edit.sfx.iter().filter(|s| s.enabled) {
+        push_fx(&s.source, s.anchor, &|x| x.sound = s.sound.clone());
+    }
+    for z in edit.effects.iter().filter(|z| z.enabled) {
+        push_fx(&z.source, z.anchor, &|x| {
+            x.zoom = "punch".into();
+            x.duration = z.duration;
+        });
+    }
+    for t in edit.titles.iter().filter(|t| t.enabled && t.kind == "meme") {
+        push_fx(&t.source, t.anchor, &|x| x.caption = t.text.clone());
+    }
+    let id_at = |source: &str, t: f64, end: bool| -> Option<String> {
+        utts.iter()
+            .filter(|u| u.source == source)
+            .find(|u| if end { (u.end - t).abs() < 0.05 } else { (u.start - t).abs() < 0.05 })
+            .map(|u| u.id.clone())
+    };
+    let music = edit
+        .music
+        .iter()
+        .filter(|m| m.enabled)
+        .filter_map(|m| Some(PlanMusic { from: id_at(&m.source_from, m.anchor_from, false)?, to: id_at(&m.source_to, m.anchor_to, true)?, track: m.track.clone() }))
+        .collect();
     Plan {
         title: edit.title.clone(),
         summary: edit.summary.clone(),
@@ -461,6 +672,8 @@ pub fn edit_to_plan(edit: &Edit, utts: &[Utterance]) -> Plan {
         broll,
         titles,
         chapters,
+        fx,
+        music,
         youtube: edit.youtube.clone(),
         notes: edit.notes.clone(),
     }
@@ -484,6 +697,27 @@ pub struct TlClip {
     pub frames_len: i64,
     pub frames_start: i64,
     pub zoom: f64,
+    pub gain_db: f64,
+}
+
+/// A sound on the timeline that isn't the clips' own audio: music, the ending song, effects.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TlAudio {
+    pub id: String,
+    /// music | song | sfx
+    pub kind: String,
+    pub name: String,
+    pub path: String,
+    pub start: f64,
+    pub end: f64,
+    /// Where in the file playback starts.
+    pub src_in: f64,
+    /// Length of the file (music loops when the cue is longer).
+    pub file_duration: f64,
+    pub fade_in: f64,
+    pub fade_out: f64,
+    pub gain_db: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -534,6 +768,7 @@ pub struct Timeline {
     pub titles: Vec<TlTitle>,
     pub chapters: Vec<TlMarker>,
     pub captions: Vec<Caption>,
+    pub audio: Vec<TlAudio>,
     pub warnings: Vec<String>,
     /// Total source duration, for "removed X%" stats.
     pub source_duration: f64,
@@ -597,6 +832,7 @@ pub fn timeline(edit: &Edit, sources: &[SourceRef]) -> Timeline {
             frames_len: len,
             frames_start: cursor,
             zoom: if c.zoom > 1.0 { c.zoom } else { 1.0 },
+            gain_db: c.gain_db,
         });
         cursor += len;
     }
@@ -659,6 +895,109 @@ pub fn timeline(edit: &Edit, sources: &[SourceRef]) -> Timeline {
         .collect();
     chapters.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap());
     tl.chapters = youtube_chapters(chapters, tl.duration);
+
+    // Punch-ins: split the clip under each effect so the zoomed part is its own clip.
+    let fr_fps = fps;
+    for z in edit.effects.iter().filter(|z| z.enabled && z.zoom > 1.0) {
+        let Some(t) = place(&z.source, z.anchor) else { continue };
+        let (a, b) = (to_f(t), to_f((t + z.duration).min(tl.duration)));
+        let mut out: Vec<TlClip> = Vec::with_capacity(tl.clips.len() + 2);
+        for c in tl.clips.drain(..) {
+            let (cs, ce) = (c.frames_start, c.frames_start + c.frames_len);
+            if b <= cs || a >= ce || b - a < 2 {
+                out.push(c);
+                continue;
+            }
+            let cut = |c: &TlClip, from: i64, to: i64, zoom: f64| {
+                let mut n = c.clone();
+                n.frames_in = c.frames_in + (from - cs);
+                n.frames_len = to - from;
+                n.frames_start = from;
+                n.src_in = n.frames_in as f64 / fr_fps;
+                n.src_out = (n.frames_in + n.frames_len) as f64 / fr_fps;
+                n.start = from as f64 / fr_fps;
+                n.end = to as f64 / fr_fps;
+                n.zoom = zoom;
+                n
+            };
+            let (za, zb) = (a.max(cs), b.min(ce));
+            if za > cs {
+                out.push(cut(&c, cs, za, c.zoom));
+            }
+            out.push(cut(&c, za, zb, z.zoom));
+            if zb < ce {
+                out.push(cut(&c, zb, ce, c.zoom));
+            }
+        }
+        tl.clips = out;
+    }
+
+    let mut audio: Vec<TlAudio> = vec![];
+    for m in edit.music.iter().filter(|m| m.enabled && !m.path.is_empty()) {
+        let (Some(a), Some(b)) = (place(&m.source_from, m.anchor_from), place(&m.source_to, (m.anchor_to - 0.05).max(m.anchor_to - 0.05))) else {
+            warnings.push(format!("music {} starts or ends in a removed part and was skipped", m.name));
+            continue;
+        };
+        if b - a < 2.0 {
+            continue;
+        }
+        audio.push(TlAudio {
+            id: m.id.clone(),
+            kind: "music".into(),
+            name: m.name.clone(),
+            path: m.path.clone(),
+            start: to_s(to_f(a)),
+            end: to_s(to_f(b + 0.05)),
+            src_in: 0.0,
+            file_duration: m.track_duration,
+            fade_in: 1.5,
+            fade_out: 2.0,
+            gain_db: m.gain_db,
+        });
+    }
+    if let Some(en) = edit.ending.as_ref().filter(|e| e.duration > 1.0 && !e.song.is_empty()) {
+        let start = (tl.duration - en.duration).max(0.0);
+        // Earlier music makes way for the song.
+        for m in audio.iter_mut() {
+            if m.end > start {
+                m.end = start.max(m.start);
+            }
+        }
+        audio.retain(|m| m.end - m.start >= 1.0);
+        audio.push(TlAudio {
+            id: "song".into(),
+            kind: "song".into(),
+            name: en.name.clone(),
+            path: en.song.clone(),
+            start: to_s(to_f(start)),
+            end: tl.duration,
+            src_in: (en.duration - (tl.duration - start)).max(0.0),
+            file_duration: en.duration,
+            fade_in: 4.0,
+            fade_out: 1.0,
+            gain_db: en.gain_db,
+        });
+    }
+    for s in edit.sfx.iter().filter(|s| s.enabled) {
+        let Some(t) = place(&s.source, s.anchor) else { continue };
+        let path = crate::fx::sound_path(&s.sound);
+        let len = crate::fx::sound_length(&s.sound);
+        audio.push(TlAudio {
+            id: s.id.clone(),
+            kind: "sfx".into(),
+            name: s.sound.clone(),
+            path: path.to_string_lossy().to_string(),
+            start: to_s(to_f(t)),
+            end: to_s(to_f((t + len).min(tl.duration))),
+            src_in: 0.0,
+            file_duration: len,
+            fade_in: 0.0,
+            fade_out: 0.0,
+            gain_db: s.gain_db,
+        });
+    }
+    audio.retain(|a| a.end > a.start);
+    tl.audio = audio;
 
     tl.captions = captions(&tl, sources);
     tl.warnings = warnings;
@@ -781,9 +1120,32 @@ mod tests {
     }
 
     #[test]
+    fn effects_split_clips_and_audio_is_placed() {
+        let clip = |id: &str, s: f64, e: f64| Clip { id: id.into(), source: "A1".into(), start: s, end: e, enabled: true, ..Default::default() };
+        let e = Edit {
+            clips: vec![clip("c1", 0.0, 10.0), clip("c2", 20.0, 30.0)],
+            effects: vec![EffectItem { id: "z1".into(), source: "A1".into(), anchor: 4.0, duration: 2.0, zoom: 1.3, enabled: true }],
+            sfx: vec![SfxItem { id: "s1".into(), source: "A1".into(), anchor: 22.0, sound: "boom".into(), gain_db: 0.0, enabled: true }],
+            ending: Some(Ending { song: "song.mp3".into(), name: "song".into(), duration: 8.0, gain_db: 0.0 }),
+            ..Default::default()
+        };
+        let info = MediaInfo { duration: 40.0, fps_num: 30, fps_den: 1, has_video: true, ..Default::default() };
+        let tl = timeline(&e, &[SourceRef { id: "A1", info: &info, words: &[] }]);
+        // c1 → [0,4) [4,6) zoomed [6,10), then c2.
+        assert_eq!(tl.clips.len(), 4, "{:?}", tl.clips);
+        assert_eq!(tl.clips[1].zoom, 1.3);
+        assert!((tl.clips[1].start - 4.0).abs() < 0.04 && (tl.clips[1].end - 6.0).abs() < 0.04);
+        assert!((tl.clips[2].src_in - 6.0).abs() < 0.04);
+        let sfx = tl.audio.iter().find(|a| a.kind == "sfx").unwrap();
+        assert!((sfx.start - 12.0).abs() < 0.04, "{sfx:?}");
+        let song = tl.audio.iter().find(|a| a.kind == "song").unwrap();
+        assert!((song.end - tl.duration).abs() < 1e-6 && (song.start - (tl.duration - 8.0)).abs() < 0.04, "{song:?}");
+    }
+
+    #[test]
     fn contiguous_utterances_merge_and_gaps_are_cut() {
         let plan = Plan {
-            segments: vec![PlanSegment { ids: vec!["U1".into(), "U2".into(), "U3".into()], label: "Intro".into(), reason: "".into() }],
+            segments: vec![PlanSegment { ids: vec!["U1".into(), "U2".into(), "U3".into()], label: "Intro".into(), ..Default::default() }],
             ..Default::default()
         };
         let d = HashMap::from([("A1".to_string(), 20.0)]);
@@ -798,7 +1160,7 @@ mod tests {
     fn unknown_and_duplicate_ids_warn() {
         let plan = Plan {
             segments: vec![PlanSegment { ids: vec!["U9".into(), "U4".into(), "U4".into()], ..Default::default() }],
-            broll: vec![PlanBroll { at: "U4".into(), offset: 0.5, duration: 30.0, query: "teeth".into(), library: Some("L1".into()), reason: "".into() }],
+            broll: vec![PlanBroll { at: "U4".into(), offset: 0.5, duration: 30.0, query: "teeth".into(), library: Some("L1".into()), ..Default::default() }],
             ..Default::default()
         };
         let d = HashMap::from([("A1".to_string(), 20.0)]);
@@ -813,10 +1175,10 @@ mod tests {
     fn timeline_maps_anchors_and_round_trips_to_plan() {
         let plan = Plan {
             segments: vec![
-                PlanSegment { ids: vec!["U3".into()], label: "Hook".into(), reason: "".into() },
-                PlanSegment { ids: vec!["U1".into(), "U2".into()], label: "Body".into(), reason: "".into() },
+                PlanSegment { ids: vec!["U3".into()], label: "Hook".into(), ..Default::default() },
+                PlanSegment { ids: vec!["U1".into(), "U2".into()], label: "Body".into(), ..Default::default() },
             ],
-            broll: vec![PlanBroll { at: "U1".into(), offset: 0.5, duration: 3.0, query: "x".into(), library: None, reason: "".into() }],
+            broll: vec![PlanBroll { at: "U1".into(), offset: 0.5, duration: 3.0, query: "x".into(), ..Default::default() }],
             chapters: vec![PlanChapter { at: "U3".into(), title: "Start".into() }],
             ..Default::default()
         };

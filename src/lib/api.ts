@@ -85,6 +85,9 @@ export const api = {
   removePhoto: (id: string, photoId: string) => call<Project>("remove_photo", { id, photoId }),
   setOutro: (id: string, path: string | null) => call<Project>("set_outro", { id, path }),
   scanFolder: (paths: string[]) => call<FolderScan>("scan_folder", { paths }),
+  addTracks: (id: string, paths: string[]) => call<Project>("add_tracks", { id, paths }),
+  updateTrack: (id: string, trackId: string, change: { description?: string; remove?: boolean }) =>
+    call<Project>("update_track", { id, trackId, description: change.description ?? null, remove: change.remove ?? null }),
   setPlaybackCaps: (hevc: boolean) => call<void>("set_playback_caps", { hevc }),
   addReference: (id: string, input: string) => call<Project>("add_reference", { id, input }),
   removeReference: (id: string, refId: string) => call<Project>("remove_reference", { id, refId }),

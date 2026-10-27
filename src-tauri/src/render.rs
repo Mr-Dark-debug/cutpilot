@@ -119,11 +119,12 @@ pub async fn render(
             } else {
                 let _ = write!(graph, "color=c=black:s={w}x{h}:r={fps}:d={dur:.6},format=yuv420p,setsar=1[v{i}];");
             }
-            if info.has_audio {
+            if info.has_audio && c.gain_db > -50.0 {
                 let fade = 0.012_f64.min(dur / 4.0);
+                let gain = if c.gain_db.abs() > 0.01 { format!(",volume={:.1}dB", c.gain_db) } else { String::new() };
                 let _ = write!(
                     graph,
-                    "[{i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,apad,atrim=0:{dur:.6},afade=t=in:d={fade:.3},afade=t=out:st={:.6}:d={fade:.3}[a{i}];",
+                    "[{i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,apad,atrim=0:{dur:.6},afade=t=in:d={fade:.3},afade=t=out:st={:.6}:d={fade:.3}{gain}[a{i}];",
                     (dur - fade).max(0.0)
                 );
             } else {
@@ -237,18 +238,20 @@ pub async fn render(
             std::fs::write(work.join(format!("title_{k}.txt")), &t.text)?;
             let scale = h as f64 / 1080.0;
             let (size, y) = match t.kind.as_str() {
-                "lower_third" => ((46.0 * scale) as u32, "h*0.78"),
-                "callout" => ((58.0 * scale) as u32, "h*0.70"),
+                "lower_third" => ((46.0 * scale) as u32, "h*0.80"),
+                "callout" => ((58.0 * scale) as u32, "h*0.72"),
+                "meme" => ((92.0 * scale) as u32, "h*0.16"),
                 _ => ((84.0 * scale) as u32, "(h-text_h)/2"),
             };
+            // Plain white text with a soft shadow (no box), like a creator's own titles.
+            let sh = ((3.0 * scale).round() as u32).max(2);
             let _ = write!(
                 graph,
-                "[{vlabel}]drawtext=fontfile={}:textfile=title_{k}.txt:expansion=none:fontsize={size}:fontcolor=white:box=1:boxcolor=black@0.55:boxborderw={}:x=(w-text_w)/2:y={y}:enable='between(t,{:.4},{:.4})'[vt{k}];",
+                "[{vlabel}]drawtext=fontfile={}:textfile=title_{k}.txt:expansion=none:fontsize={size}:fontcolor=white:shadowcolor=black@0.6:shadowx={sh}:shadowy={sh}:x=(w-text_w)/2:y={y}:enable='between(t,{:.4},{:.4})'[vt{k}];",
                 match indic_font {
                     Some(f) if needs_indic_font(&t.text) => f,
                     _ => "font.ttf",
                 },
-                (size as f64 * 0.35) as u32,
                 t.start,
                 t.end
             );
@@ -263,15 +266,61 @@ pub async fn render(
         let cap_font = if indic_font.is_some() && tl.captions.iter().any(|c| needs_indic_font(&c.text)) { "Nirmala UI" } else { "Arial" };
         let _ = write!(
             graph,
-            "[{vlabel}]subtitles=captions.srt:fontsdir=.:force_style='FontName={cap_font},FontSize={size},Bold=1,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Shadow=0,Alignment=2,MarginV={margin}'[vc];"
+            "[{vlabel}]subtitles=captions.srt:fontsdir=.:force_style='FontName={cap_font},FontSize={size},Bold=1,PrimaryColour=&H00FFFFFF,OutlineColour=&H60000000,BackColour=&H80000000,BorderStyle=1,Outline=1,Shadow=1,Alignment=2,MarginV={margin}'[vc];"
         );
         vlabel = "vc".into();
         video_filtered = true;
     }
 
     // Audio.
-    let music = project.music.as_ref().filter(|m| opts.music && Path::new(m).exists());
-    if let Some(m) = music {
+    let cues: Vec<&crate::edit::TlAudio> = tl.audio.iter().filter(|a| Path::new(&a.path).exists()).filter(|a| opts.music || a.kind == "sfx").collect();
+    let music = project.music.as_ref().filter(|m| opts.music && Path::new(m).exists() && !tl.audio.iter().any(|a| a.kind != "sfx"));
+    if !cues.is_empty() {
+        let (mut beds, mut fx) = (vec![], vec![]);
+        for a in &cues {
+            let len = a.end - a.start;
+            if a.kind == "sfx" {
+                args.extend(["-i".into(), a.path.clone()]);
+            } else {
+                args.extend(["-stream_loop".into(), "-1".into(), "-ss".into(), format!("{:.3}", a.src_in), "-t".into(), format!("{len:.3}"), "-i".into(), a.path.clone()]);
+            }
+            // Music sits well under the voice (and ducks further when someone talks); the
+            // closing song is louder; effects are short accents.
+            let base = match a.kind.as_str() {
+                "song" => -5.0,
+                "sfx" => -6.0,
+                _ => -13.0,
+            } + a.gain_db;
+            let delay = (a.start * 1000.0).round() as u64;
+            let mut chain = format!("[{input_n}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=0:{len:.3}");
+            if a.fade_in > 0.0 {
+                let _ = write!(chain, ",afade=t=in:d={:.2}", a.fade_in.min(len / 2.0));
+            }
+            if a.fade_out > 0.0 {
+                let _ = write!(chain, ",afade=t=out:st={:.3}:d={:.2}", (len - a.fade_out).max(0.0), a.fade_out.min(len / 2.0));
+            }
+            let _ = write!(chain, ",volume={base:.1}dB,adelay={delay}|{delay}[c{input_n}];");
+            graph.push_str(&chain);
+            if a.kind == "sfx" { fx.push(input_n) } else { beds.push(input_n) }
+            input_n += 1;
+        }
+        let mut mix_inputs = vec!["voice".to_string()];
+        if beds.is_empty() {
+            let _ = write!(graph, "[0:a]anull[voice];");
+        } else {
+            let labels: String = beds.iter().map(|i| format!("[c{i}]")).collect();
+            let _ = write!(
+                graph,
+                "[0:a]asplit=2[voice][key];{labels}amix=inputs={}:duration=longest:normalize=0[bed];\
+                 [bed][key]sidechaincompress=threshold=0.025:ratio=8:attack=20:release=600:makeup=1[duck];",
+                beds.len()
+            );
+            mix_inputs.push("duck".into());
+        }
+        mix_inputs.extend(fx.iter().map(|i| format!("c{i}")));
+        let labels: String = mix_inputs.iter().map(|l| format!("[{l}]")).collect();
+        let _ = write!(graph, "{labels}amix=inputs={}:duration=first:normalize=0,{loudnorm},aresample=48000[aout];", mix_inputs.len());
+    } else if let Some(m) = music {
         args.extend(["-stream_loop".into(), "-1".into(), "-t".into(), format!("{:.3}", tl.duration), "-i".into(), m.clone()]);
         let fade_st = (tl.duration - 3.0).max(0.0);
         let _ = write!(
@@ -344,4 +393,109 @@ async fn measure_loudness(ffmpeg: &Path, work: &Path, cancel: &CancellationToken
         return Ok(None);
     }
     Ok(Some(Loudness { i, tp, lra, thresh, offset }))
+}
+
+/// Pre-mixed audio stems for DaVinci Resolve: music (ducked under the voice),
+/// the closing song and the sound effects, each one file that starts at 0 and
+/// runs the whole edit. Returns (track name, path) for the stems that have content.
+pub async fn audio_stems(project: &Project, tl: &Timeline, base: &Path, cancel: &CancellationToken) -> Result<Vec<(String, String)>> {
+    let ffmpeg = tools::ffmpeg()?;
+    let work = base.with_extension("stems");
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work)?;
+    // The voice as a key for ducking: every kept range of the (16 kHz mono)
+    // analysis audio, silence where a clip is muted or has no sound.
+    let silence = work.join("silence.wav");
+    crate::proc::run_ok(
+        &ffmpeg,
+        &["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono", "-t", "120", "-c:a", "pcm_s16le", &silence.to_string_lossy()],
+        crate::proc::RunOpts { keep_bytes: 16 * 1024, ..Default::default() },
+    )
+    .await?;
+    let mut list = String::new();
+    for c in &tl.clips {
+        let wav = project.work_dir(&c.source).join("audio.wav");
+        let len = c.src_out - c.src_in;
+        if wav.exists() && c.gain_db > -50.0 {
+            let _ = writeln!(list, "file '{}'\ninpoint {:.6}\noutpoint {:.6}", wav.to_string_lossy().replace('\\', "/").replace('\'', "'\\''"), c.src_in, c.src_out);
+        } else {
+            let mut left = len;
+            while left > 0.0005 {
+                let piece = left.min(120.0);
+                let _ = writeln!(list, "file 'silence.wav'\ninpoint 0\noutpoint {piece:.6}");
+                left -= piece;
+            }
+        }
+    }
+    std::fs::write(work.join("key.txt"), list)?;
+    let key = work.join("key.wav");
+    crate::proc::run_ok(
+        &ffmpeg,
+        &["-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", "key.txt", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", &key.to_string_lossy()],
+        crate::proc::RunOpts { cwd: Some(work.clone()), cancel: Some(cancel.clone()), keep_bytes: 64 * 1024, ..Default::default() },
+    )
+    .await?;
+
+    let mut out = vec![];
+    for (kind, label) in [("music", "Music"), ("song", "Song"), ("sfx", "Sound effects")] {
+        let cues: Vec<&crate::edit::TlAudio> = tl.audio.iter().filter(|a| a.kind == kind && Path::new(&a.path).exists()).collect();
+        if cues.is_empty() {
+            continue;
+        }
+        let duck = kind != "sfx";
+        let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-y"].map(String::from).to_vec();
+        let mut graph = String::new();
+        let mut n = 0;
+        if duck {
+            args.extend(["-i".into(), key.to_string_lossy().to_string()]);
+            n = 1;
+        }
+        let mut labels = String::new();
+        for a in &cues {
+            let len = a.end - a.start;
+            if a.kind == "sfx" {
+                args.extend(["-i".into(), a.path.clone()]);
+            } else {
+                args.extend(["-stream_loop".into(), "-1".into(), "-ss".into(), format!("{:.3}", a.src_in), "-t".into(), format!("{len:.3}"), "-i".into(), a.path.clone()]);
+            }
+            let base_db = match a.kind.as_str() {
+                "song" => -5.0,
+                "sfx" => -6.0,
+                _ => -13.0,
+            } + a.gain_db;
+            let delay = (a.start * 1000.0).round() as u64;
+            let _ = write!(graph, "[{n}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=0:{len:.3}");
+            if a.fade_in > 0.0 {
+                let _ = write!(graph, ",afade=t=in:d={:.2}", a.fade_in.min(len / 2.0));
+            }
+            if a.fade_out > 0.0 {
+                let _ = write!(graph, ",afade=t=out:st={:.3}:d={:.2}", (len - a.fade_out).max(0.0), a.fade_out.min(len / 2.0));
+            }
+            let _ = write!(graph, ",volume={base_db:.1}dB,adelay={delay}|{delay}[c{n}];");
+            let _ = write!(labels, "[c{n}]");
+            n += 1;
+        }
+        // A second longer than the edit: Resolve takes a clip that runs even one frame
+        // past the end of its media as offline.
+        let dur = tl.duration + 1.0;
+        if cues.len() > 1 {
+            let _ = write!(graph, "{labels}amix=inputs={}:duration=longest:normalize=0[mix];", cues.len());
+        } else {
+            let _ = write!(graph, "{labels}anull[mix];");
+        }
+        if duck {
+            let _ = write!(
+                graph,
+                "[0:a]aresample=48000,aformat=channel_layouts=stereo[key];[mix][key]sidechaincompress=threshold=0.025:ratio=8:attack=20:release=600:makeup=1[d];[d]apad=whole_dur={dur:.3},atrim=0:{dur:.3}[out]"
+            );
+        } else {
+            let _ = write!(graph, "[mix]apad=whole_dur={dur:.3},atrim=0:{dur:.3}[out]");
+        }
+        let file = PathBuf::from(format!("{}-{kind}.m4a", base.to_string_lossy()));
+        args.extend(["-filter_complex".into(), graph, "-map".into(), "[out]".into(), "-c:a".into(), "aac".into(), "-b:a".into(), "192k".into(), file.to_string_lossy().to_string()]);
+        crate::proc::run_ok(&ffmpeg, &args, crate::proc::RunOpts { cancel: Some(cancel.clone()), keep_bytes: 64 * 1024, ..Default::default() }).await?;
+        out.push((label.to_string(), file.to_string_lossy().to_string()));
+    }
+    let _ = std::fs::remove_dir_all(&work);
+    Ok(out)
 }

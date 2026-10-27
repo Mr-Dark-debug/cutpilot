@@ -186,6 +186,7 @@ export interface Project {
   dir: string;
   sources: Source[];
   photos: Photo[];
+  musicTracks?: Track[];
   references: Reference[];
   brief: string;
   styleId: string;
@@ -203,6 +204,7 @@ export interface Project {
 export interface Segment {
   label: string;
   reason: string;
+  montage?: boolean;
 }
 
 export interface Clip {
@@ -215,6 +217,70 @@ export interface Clip {
   text: string;
   /** Punch-in zoom; 1 (or 0 in older edits) means none. */
   zoom: number;
+  /** Volume change of the clip's own sound in dB (montage shots are muted). */
+  gainDb?: number;
+}
+
+export interface SfxItem {
+  id: string;
+  source: string;
+  anchor: number;
+  sound: string;
+  gainDb: number;
+  enabled: boolean;
+}
+
+export interface EffectItem {
+  id: string;
+  source: string;
+  anchor: number;
+  duration: number;
+  zoom: number;
+  enabled: boolean;
+}
+
+export interface MusicCue {
+  id: string;
+  track: string;
+  path: string;
+  name: string;
+  trackDuration: number;
+  sourceFrom: string;
+  anchorFrom: number;
+  sourceTo: string;
+  anchorTo: number;
+  gainDb: number;
+  enabled: boolean;
+}
+
+export interface Ending {
+  song: string;
+  name: string;
+  duration: number;
+  gainDb: number;
+}
+
+export interface Track {
+  id: string;
+  path: string;
+  name: string;
+  description: string;
+  duration: number;
+}
+
+export interface TlAudio {
+  id: string;
+  /** music | song | sfx */
+  kind: string;
+  name: string;
+  path: string;
+  start: number;
+  end: number;
+  srcIn: number;
+  fileDuration: number;
+  fadeIn: number;
+  fadeOut: number;
+  gainDb: number;
 }
 
 export interface Asset {
@@ -238,6 +304,8 @@ export interface Broll {
   query: string;
   reason: string;
   library: string | null;
+  /** Photo ids shown together as a collage. */
+  photos?: string[];
   asset: Asset | null;
   enabled: boolean;
 }
@@ -279,6 +347,10 @@ export interface Edit {
   broll: Broll[];
   titles: TitleItem[];
   chapters: Chapter[];
+  sfx?: SfxItem[];
+  effects?: EffectItem[];
+  music?: MusicCue[];
+  ending?: Ending | null;
   youtube: Youtube;
   warnings: string[];
 }
@@ -292,6 +364,7 @@ export interface TlClip {
   start: number;
   end: number;
   zoom: number;
+  gainDb?: number;
 }
 
 export interface TlBroll {
@@ -327,6 +400,7 @@ export interface Timeline {
   titles: TlTitle[];
   chapters: { start: number; title: string }[];
   captions: Caption[];
+  audio?: TlAudio[];
   warnings: string[];
   sourceDuration: number;
 }
