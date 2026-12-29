@@ -163,11 +163,12 @@ pub async fn end_card(out: &Path, text: &str, w: u32, h: u32, fps: (u32, u32), d
         )
         .await?;
     }
-    // The note bounces inside the right part of the frame.
-    let (x0, x1) = ((w as f64 * 0.52) as u32, w - nw - (w / 40));
-    let (y0, y1) = (h / 12, h - nh - h / 12);
+    // The note bounces around the whole frame (DVD-logo style), at different
+    // speeds on x and y so its path wanders all over the screen.
+    let (x0, x1) = (w / 60, w - nw - w / 60);
+    let (y0, y1) = (h / 30, h - nh - h / 30);
     let (rw, rh) = ((x1 - x0) as f64, (y1 - y0) as f64);
-    let (vx, vy) = (rw / 2.3, rh / 1.7);
+    let (vx, vy) = (rw / 2.9, rh / 2.1);
     let x = format!("{x0}+abs(mod(t*{vx:.2}+{:.1},{:.1})-{rw:.1})", rw * 0.3, rw * 2.0);
     let y = format!("{y0}+abs(mod(t*{vy:.2}+{:.1},{:.1})-{rh:.1})", rh * 0.7, rh * 2.0);
     let bounce = format!("(floor((t*{vx:.2}+{:.1})/{rw:.1})+floor((t*{vy:.2}+{:.1})/{rh:.1}))", rw * 0.3, rh * 0.7);

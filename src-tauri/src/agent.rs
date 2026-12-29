@@ -37,7 +37,14 @@ pub async fn run(engine: &EngineChoice, req: &Request, cancel: &CancellationToke
 
 /// Errors the other engine can get around: out of usage, not signed in, not installed.
 fn is_limit_error(msg: &str) -> bool {
-    msg.contains("usage limit") || msg.contains("not signed in") || msg.contains("is not installed")
+    let m = msg.to_lowercase();
+    m.contains("usage limit")
+        || m.contains("not signed in")
+        || m.contains("is not installed")
+        // An expired sign-in fails every call the same way: switch engines.
+        || m.contains("failed to authenticate")
+        || m.contains("oauth session expired")
+        || m.contains("please run /login")
 }
 
 /// The other engine, if it's installed and signed in.

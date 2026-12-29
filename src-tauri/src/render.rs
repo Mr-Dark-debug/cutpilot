@@ -34,7 +34,10 @@ impl Default for RenderOpts {
     }
 }
 
+/// Clips per pass-A ffmpeg run. Every clip is a decoder; 4K HEVC decoders take
+/// a lot of memory, so big footage goes in smaller groups.
 const CHUNK: usize = 24;
+const CHUNK_4K: usize = 6;
 
 fn even(x: f64) -> u32 {
     ((x / 2.0).round() as u32).max(1) * 2
@@ -100,7 +103,8 @@ pub async fn render(
     let enc = media::h264_args(&opts.quality).await;
 
     // ---------------- pass A: assemble clips
-    let chunks: Vec<_> = tl.clips.chunks(CHUNK).collect();
+    let big = project.sources.iter().filter_map(|s| s.info.as_ref()).any(|i| i.width as u64 * i.height as u64 > 2560 * 1440);
+    let chunks: Vec<_> = tl.clips.chunks(if big { CHUNK_4K } else { CHUNK }).collect();
     let mut parts = vec![];
     for (ci, chunk) in chunks.iter().enumerate() {
         if cancel.is_cancelled() {
@@ -112,6 +116,9 @@ pub async fn render(
             let src = project.source(&c.source).ok_or_else(|| anyhow::anyhow!("source {} missing", c.source))?;
             let info = src.info.clone().unwrap_or_default();
             let dur = c.src_out - c.src_in;
+            if big {
+                args.extend(["-threads".into(), "2".into()]);
+            }
             args.extend(["-ss".into(), format!("{:.6}", c.src_in), "-t".into(), format!("{dur:.6}"), "-i".into(), src.path.clone()]);
             if info.has_video {
                 let zoom = if c.zoom > 1.001 { format!("crop=iw/{z:.4}:ih/{z:.4},", z = c.zoom) } else { String::new() };
